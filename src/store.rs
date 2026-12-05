@@ -20,6 +20,8 @@ pub const EVENT_KINDS: &[&str] = &[
     "install_failed",
     "applied",
     "notified",
+    "self_update_ok",
+    "self_update_failed",
 ];
 
 const MIGRATION_SQL: &str = r#"
@@ -274,6 +276,17 @@ impl Store {
     pub fn pending_update(&self, app: &str) -> Result<Option<String>> {
         self.conn.query_row("SELECT version FROM pending_updates WHERE app_id=?1", [app], |row| row.get(0))
             .optional().map_err(Into::into)
+    }
+
+    /// Every app with an interrupted or running update marker.
+    pub fn pending_update_list(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT app_id, version FROM pending_updates ORDER BY app_id")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn begin_update(&self, app: &str, version: &str) -> Result<()> {

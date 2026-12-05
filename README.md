@@ -75,7 +75,104 @@ cargo build                 # debug binary: target/debug/updatium
 cargo build --release       # optimized binary: target/release/updatium
 ```
 
-### Upgrade an existing installation
+### Self-update
+
+`updatium self-update` previews a source build of Updatium itself and, with
+`--yes`, replaces the executable that is running the command. Preview is the
+default; `--check` makes it explicit and never builds:
+
+```bash
+updatium self-update --check
+updatium self-update --yes
+updatium self-update --json --check
+```
+
+The trusted default is `https://github.com/MasterLegoYoda/updatium.git` at that
+repository's default branch (`HEAD`). Configure a fork or another channel in
+the global config, or override it deliberately for one invocation:
+
+```toml
+[self_update]
+repo_url = "https://github.com/MasterLegoYoda/updatium.git"
+ref = "HEAD"             # branch, tag, HEAD, or a full 40-character commit
+timeout_secs = 3600      # isolated cargo build deadline
+```
+
+```bash
+updatium self-update --check --repo-url "$PWD" --ref HEAD
+updatium self-update --yes --ref v1.2.3
+```
+
+Plain `http://`, `git://`, and relative source paths are refused; use HTTPS,
+SSH, `file://`, or an absolute local path for a deliberate custom build. A
+custom source or revision is labeled in the preview. `ref` is resolved with
+`git ls-remote` to a full commit and shown before any build code runs. The
+preview also reports the running binary's embedded revision, the exact
+destination, PATH copies and symlink resolutions, destination writability, and
+pending application updates.
+
+A source build embeds its Git revision plus a dirty-tree marker. An update is
+reported as already current only when that revision equals the selected commit
+and the build was clean. Builds without embedded provenance, and dirty local
+builds, are reported as unknown identity rather than being treated as current
+because the package version string happens to match.
+
+Applying an update:
+
+1. Takes an exclusive operation lock. Application updates and interactive TUI
+   sessions hold a shared lock, so self-update refuses while they are running;
+   a pending or interrupted application update also blocks it. Concurrent
+   self-updates fail fast with an actionable message. Scheduled `check` runs
+   may continue because they do not replace files.
+2. Checks for `git`, Cargo, Rust 1.90 or newer, and a C compiler. It requires a
+   writable destination directory and never invokes `sudo` or another privilege
+   escalation. If the destination is not writable, the installation must be
+   upgraded by its package manager or owner.
+3. Fetches the exact resolved commit into a fresh temporary checkout under the
+   cache directory, requires `Cargo.lock`, verifies the selected manifest is the
+   `updatium` package, and builds with
+   `cargo build --release --locked --bin updatium` into a fresh target
+   directory. The user's checkout and any inherited target directory are not
+   used.
+4. Validates that the candidate is a nonempty executable whose `--version`
+   identifies as Updatium. It copies the current executable to a hidden
+   `.<binary>.updatium-previous` sibling, writes the candidate to the same
+   directory, atomically renames it into place, and runs the installed
+   destination's `--version`. If that post-activation check fails, the previous
+   binary is restored atomically.
+
+The previous binary is preserved until activation validates. An interruption
+before replacement leaves the old executable intact. An interruption after the
+rename leaves the already-validated new executable and the hidden backup for
+manual recovery; a crash may also leave `.updatium-new-*` staging files and an
+isolated build directory under the cache. Inspect them before removing
+anything. Permission bits are preserved; extended attributes and file
+capabilities are not. Power-loss durability is not claimed.
+
+Self-update replaces only the displayed target. Another copy earlier on `PATH`
+or a service's `ExecStart` is not changed; update those separately. It does not
+modify application configuration, state, managed installations, or application
+data, and it does not run the new binary against the state database. Apply
+attempts append `self_update_ok` or `self_update_failed` to the existing event
+history when the state database is present; they do not change application
+installation state. The new binary may create missing SQLite tables on its next
+ordinary invocation, but there is no general cross-version schema migration or
+compatibility guarantee.
+Replacing the binary does not roll back configuration, database state, or
+application changes; restore matching backups if a revision must be reversed.
+Review release notes before applying an update.
+
+The repository's release workflow builds from source and embeds the pushed
+commit as the build revision, but this workflow builds the selected source
+itself rather than downloading a release asset. If a prebuilt self-update
+channel is added later, artifact integrity must be verified before activation;
+the source-build path remains the fallback.
+
+### Upgrade an existing installation manually
+
+Routine source installations can use `self-update` above. Use the manual
+procedure when you need a different prefix or copy, cannot satisfy the build or
+permission checks, or deliberately want to control each step.
 
 1. Choose the newer source revision deliberately and read its release notes for
    configuration or state changes. Find the binary currently used with
@@ -357,7 +454,7 @@ claim that it was installed. A track-only update exits successfully.
 |---|---|---|
 | Config (`config.{toml,yaml,yml,json}`, `apps.d/`, `providers.d/`) | `$XDG_CONFIG_HOME/updatium/` | |
 | State (`state.db`, `installs/`, `src/`, `script-snapshots/`) | `$XDG_DATA_HOME/updatium/` | |
-| Cache (`downloads/`) | `$XDG_CACHE_HOME/updatium/downloads/` | |
+| Cache (`downloads/`, temporary `self-update/` builds) | `$XDG_CACHE_HOME/updatium/` | |
 | Desktop entries | `~/.local/share/applications/` | |
 
 Set `UPDATIUM_HOME=<dir>` or pass `--home <dir>` to relocate everything under
@@ -378,7 +475,16 @@ notify_cmd = []                  # argv; JSON summary piped to stdin; empty = of
 [github]
 token_cmd = []                   # argv whose stdout line 1 is a PAT;
                                  # falls back to $GITHUB_TOKEN; never stored plaintext
+
+[self_update]
+repo_url = "https://github.com/MasterLegoYoda/updatium.git"
+ref = "HEAD"                     # branch, tag, HEAD, or full commit
+timeout_secs = 3600              # isolated cargo build deadline
 ```
+
+`self_update.repo_url` and `self_update.ref` select the default source and
+revision for `updatium self-update`; `--repo-url` and `--ref` override them for
+a deliberate custom build.
 
 ## App files `apps.d/<id>.toml`
 
@@ -639,6 +745,7 @@ updatium add <id> --provider <p> [--edit] [--format toml|yaml|json]
 updatium list [--json]
 updatium check [ids...|--all] [--json]     # default: all enabled
 updatium update (<id>|--all) [--yes] [--dry-run] [--force]
+updatium self-update [--check] [--yes] [--repo-url <url>] [--ref <ref>]
 updatium unpin <id>
 updatium untrack <id> [--yes]
 updatium uninstall <id> [--yes]
@@ -710,6 +817,11 @@ Updatium process is using them before removing them.
 * **Symlink hygiene** — `~/.local/bin` entries are replaced only when they are
   our own symlinks pointing into this app's install tree; foreign files are
   never overwritten (reported as conflicts).
+* **Self-update trust** — a source self-update executes build scripts, build
+  dependencies, and compiler code from the selected revision. Use only trusted
+  HTTPS/SSH sources and revisions, and review the resolved commit in the
+  preview. Activation validates the candidate and replaces only the displayed
+  executable; it does not migrate state or escalate privileges.
 * **Secrets** — GitHub tokens come from `token_cmd` stdout or env at runtime;
   never persisted.
 

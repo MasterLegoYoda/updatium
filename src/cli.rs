@@ -111,6 +111,21 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Build and replace this Updatium executable from a deliberate source revision
+    SelfUpdate {
+        /// Resolve and show the selected source/revision without building or replacing
+        #[arg(long, conflicts_with = "yes")]
+        check: bool,
+        /// Build the selected revision and atomically replace the executable
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Override the trusted upstream Git repository (deliberate custom build)
+        #[arg(long, value_name = "URL")]
+        repo_url: Option<String>,
+        /// Override the selected branch, tag, HEAD, or full commit
+        #[arg(long = "ref", value_name = "REF")]
+        git_ref: Option<String>,
+    },
     /// Release an app's version pin without changing its other policies
     Unpin {
         /// App identifier
@@ -702,6 +717,40 @@ fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
     for item in &preview.limitations { println!("  note: {item}"); }
 }
 
+fn print_self_update_report(report: &crate::self_update::Report) {
+    println!("source:            {}", report.source);
+    println!("requested ref:     {}", report.requested_ref);
+    println!("resolved revision: {}", report.resolved_revision);
+    let revision = report
+        .current_revision
+        .as_deref()
+        .map(crate::build_info::short_revision)
+        .unwrap_or("unknown");
+    println!(
+        "current build:     updatium {} (revision {}{})",
+        report.current_version,
+        revision,
+        if report.current_dirty { ", dirty source" } else { "" }
+    );
+    println!("destination:       {}", report.executable.target);
+    if report.executable.running != report.executable.target {
+        println!("running executable: {}", report.executable.running);
+    }
+    for note in &report.executable.notes {
+        println!("  note: {note}");
+    }
+    for warning in &report.warnings {
+        println!("  warning: {warning}");
+    }
+    for action in &report.actions {
+        println!("  {action}");
+    }
+    if let Some(failed) = &report.failed {
+        println!("FAILED: {failed}");
+    }
+    println!("status:            {}", report.status.label());
+}
+
 fn summarize_exit(failures: usize, pending: usize) -> Result<i32> {
     Ok(if failures > 0 || pending > 0 { 2 } else { 0 })
 }
@@ -972,6 +1021,33 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 }
                 summarize_exit(failures.len(), if any_pending { 1 } else { 0 })
             })
+        }
+        Cmd::SelfUpdate {
+            check,
+            yes,
+            repo_url,
+            git_ref,
+        } => {
+            anyhow::ensure!(
+                !(*check && *yes),
+                "--check previews without building; omit --yes when checking"
+            );
+            let runtime = tokio::runtime::Runtime::new()?;
+            let options = crate::self_update::Options {
+                apply: *yes,
+                repo_url: repo_url.clone(),
+                git_ref: git_ref.clone(),
+                announce: true,
+                ..Default::default()
+            };
+            let report =
+                runtime.block_on(crate::self_update::run(cli.home.as_deref(), &options))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_self_update_report(&report);
+            }
+            Ok(if report.failed.is_some() { 1 } else { 0 })
         }
         Cmd::Approve { id, show_diff, yes } => {
             let e = Engine::new(cli.home.as_deref())?;

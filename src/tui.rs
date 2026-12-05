@@ -195,6 +195,11 @@ enum Cmd {
 }
 
 fn interactive(home: Option<&Path>) -> Result<()> {
+    // Keep the session visible to self-update for its whole lifetime. A
+    // terminal UI can still write state after the executable changes on disk;
+    // refusing the self-update is safer than leaving an old binary running.
+    let home_paths = HomePaths::resolve(home)?;
+    let _session_lock = crate::lock::try_shared(&home_paths, "the TUI session")?;
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (msg_tx, msg_rx) = mpsc::channel::<UiMsg>();
     let worker_home = home.map(Path::to_path_buf);

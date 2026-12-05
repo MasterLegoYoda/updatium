@@ -431,6 +431,9 @@ impl Engine {
     async fn update_inner(
         &self, id: &str, o: &UpdateOpts, progress: ProgressCallback<'_>, bulk: bool,
     ) -> Result<UpdateReport> {
+        // Updates hold a shared operation lock; self-update needs the exclusive
+        // lock and therefore cannot replace the executable mid-update.
+        let _operation = crate::lock::try_shared(&self.home, "an update")?;
         progress(UpdateProgress::Stage("Checking for updates"));
         // Step 1: pick target version.
         // Lock before reading configuration so untracking cannot race an update.

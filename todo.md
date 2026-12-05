@@ -35,24 +35,32 @@ diagnostic rather than installing a guessed artifact.
 
 ### P2 — Updatium self-update
 
-Add an explicit self-update workflow. The current distribution is source-based
-and prebuilt binaries are deferred, so the initial workflow must work with the
-existing source-build model rather than depend on unpublished release assets.
-This is a planned capability, not an implemented command.
+Implemented as `updatium self-update` for the source-build distribution. It
+resolves a trusted upstream ref to an exact commit, previews the identity and
+destination, builds with `cargo build --release --locked` in an isolated
+checkout, validates the candidate, and atomically replaces the running
+executable. Prebuilt release assets are not downloaded.
 
-- [ ] Define a trusted upstream source and version/revision-selection policy, with an explicit override for deliberate custom builds. Resolve the selected source to a specific revision and show it before executing build code.
-- [ ] Offer a non-mutating preview/check and explicit confirmation for applying an update; distinguish an already-current build from an unknown build identity rather than relying only on an unchanged package version string.
-- [ ] Fetch and build in an isolated checkout with the lockfile honored. Do not modify the user's working checkout, discard local changes, or accidentally select unrelated build artifacts from an inherited target directory.
-- [ ] Check required tools and destination permissions, report build/download failures clearly, and never invoke privilege escalation implicitly. Explain when an externally managed installation must be upgraded through its owner instead.
-- [ ] Identify and display the actual executable being replaced, accounting for PATH copies and symlinks. Validate the candidate executable before activation, then atomically replace the intended binary on the same filesystem while preserving the previous working binary until activation succeeds.
-- [ ] Serialize concurrent self-updates and define interaction with running updates, TUI sessions, and scheduled jobs. Preserve application configuration, state, and managed installations; do not assume new and old processes can safely share arbitrary future schemas.
-- [ ] Document source-code execution trust, revision/channel selection, interruption behavior, recovery, and configuration/database compatibility limits. Do not claim binary rollback also rolls back state or application changes.
-- [ ] Add isolated verification for a successful self-update, an already-current revision, failed builds, invalid candidates, unwritable destinations, and failed activation. Prove that failures leave the existing executable runnable and user state untouched.
-- [ ] Document installation provenance and the new workflow. If prebuilt distribution is added later, verify artifact integrity before activation and retain the source-build path where supported.
+- [x] Define a trusted upstream source and version/revision-selection policy, with an explicit override for deliberate custom builds. Resolve the selected source to a specific revision and show it before executing build code.
+- [x] Offer a non-mutating preview/check and explicit confirmation for applying an update; distinguish an already-current build from an unknown build identity rather than relying only on an unchanged package version string.
+- [x] Fetch and build in an isolated checkout with the lockfile honored. Do not modify the user's working checkout, discard local changes, or accidentally select unrelated build artifacts from an inherited target directory.
+- [x] Check required tools and destination permissions, report build/download failures clearly, and never invoke privilege escalation implicitly. Explain when an externally managed installation must be upgraded through its owner instead.
+- [x] Identify and display the actual executable being replaced, accounting for PATH copies and symlinks. Validate the candidate executable before activation, then atomically replace the intended binary on the same filesystem while preserving the previous working binary until activation succeeds.
+- [x] Serialize concurrent self-updates and define interaction with running updates, TUI sessions, and scheduled jobs. Preserve application configuration, state, and managed installations; do not assume new and old processes can safely share arbitrary future schemas.
+- [x] Document source-code execution trust, revision/channel selection, interruption behavior, recovery, and configuration/database compatibility limits. Do not claim binary rollback also rolls back state or application changes.
+- [x] Add isolated verification for a successful self-update, an already-current revision, failed builds, invalid candidates, unwritable destinations, and failed activation. Prove that failures leave the existing executable runnable and user state untouched.
+- [x] Document installation provenance and the new workflow. If prebuilt distribution is added later, verify artifact integrity before activation and retain the source-build path where supported.
 
 **Success:** a source-installed Updatium can deliberately upgrade its own
 executable without a manual checkout/build/install sequence, while failure
 preserves the existing executable and does not reset application state.
+
+The source build embeds its Git revision and dirty marker; the release workflow
+passes the pushed commit explicitly. Self-update holds an exclusive operation
+lock, while application updates and the interactive TUI hold a shared lock.
+Pending application updates block activation. Failed builds and failed
+post-activation validation leave the previous executable runnable; the new
+binary is never run against the existing state database.
 
 ### P2 — Complete uninstall lifecycle
 

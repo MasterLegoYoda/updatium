@@ -183,6 +183,61 @@ impl Default for GithubGlobalCfg {
     }
 }
 
+/// Trusted upstream for `updatium self-update`; CLI flags override it for
+/// deliberate custom builds. The default tracks the repository's default branch.
+pub const DEFAULT_SELF_UPDATE_REPO: &str = "https://github.com/MasterLegoYoda/updatium.git";
+pub const DEFAULT_SELF_UPDATE_REF: &str = "HEAD";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfUpdateCfg {
+    #[serde(default = "d_self_update_repo")]
+    pub repo_url: String,
+    /// Branch, tag, `HEAD`, or full commit used to select the build revision.
+    #[serde(rename = "ref", default = "d_self_update_ref")]
+    pub git_ref: String,
+    /// Deadline for the isolated `cargo build --release --locked` step.
+    #[serde(default = "d_self_update_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn d_self_update_repo() -> String {
+    DEFAULT_SELF_UPDATE_REPO.into()
+}
+
+fn d_self_update_ref() -> String {
+    DEFAULT_SELF_UPDATE_REF.into()
+}
+
+fn d_self_update_timeout() -> u64 {
+    3600
+}
+
+impl Default for SelfUpdateCfg {
+    fn default() -> Self {
+        SelfUpdateCfg {
+            repo_url: d_self_update_repo(),
+            git_ref: d_self_update_ref(),
+            timeout_secs: d_self_update_timeout(),
+        }
+    }
+}
+
+impl SelfUpdateCfg {
+    fn validate(&self) -> Result<()> {
+        if self.repo_url.trim().is_empty() {
+            bail!("self_update.repo_url must not be empty");
+        }
+        if self.git_ref.trim().is_empty() {
+            bail!("self_update.ref must not be empty");
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > 86_400 {
+            bail!("self_update.timeout_secs must be between 1 and 86400");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
@@ -201,6 +256,8 @@ pub struct GlobalConfig {
     pub proxy: Option<String>,
     #[serde(default)]
     pub github: GithubGlobalCfg,
+    #[serde(default)]
+    pub self_update: SelfUpdateCfg,
     /// Resolved runtime paths, injected by the engine after HomePaths::resolve.
     /// Not serialized; defaults to XDG locations.
     #[serde(skip, default = "default_home_paths")]
@@ -240,7 +297,13 @@ impl GlobalConfig {
         let ir = ConfigFormat::from_path(path)?
             .parse(&text)
             .with_context(|| format!("parsing {}", path.display()))?;
-        serde_json::from_value(ir).with_context(|| format!("parsing {}", path.display()))
+        let config: GlobalConfig =
+            serde_json::from_value(ir).with_context(|| format!("parsing {}", path.display()))?;
+        config
+            .self_update
+            .validate()
+            .with_context(|| format!("validating {}", path.display()))?;
+        Ok(config)
     }
 }
 
@@ -1054,12 +1117,29 @@ mod tests {
         assert_eq!(g.max_parallel_checks, 4);
         assert_eq!(g.download_timeout_secs, 600);
         assert_eq!(g.max_download_mb, 2048);
+        assert_eq!(g.self_update.repo_url, DEFAULT_SELF_UPDATE_REPO);
+        assert_eq!(g.self_update.git_ref, "HEAD");
+        assert_eq!(g.self_update.timeout_secs, 3600);
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[self_update]\nrepo_url = 'https://example.com/fork.git'\nref = 'v1.2.3'\ntimeout_secs = 120\n",
+        )
+        .unwrap();
+        let g = GlobalConfig::load(&p).unwrap();
+        assert_eq!(g.self_update.repo_url, "https://example.com/fork.git");
+        assert_eq!(g.self_update.git_ref, "v1.2.3");
+        assert_eq!(g.self_update.timeout_secs, 120);
+
         std::fs::write(&p, "max_paralel_checks = 4\n").unwrap();
         let err = GlobalConfig::load(&p).unwrap_err();
         assert!(format!("{err:#}").contains("max_paralel_checks"), "{err:#}");
+
+        std::fs::write(&p, "[self_update]\ntimeout_secs = 0\n").unwrap();
+        let err = GlobalConfig::load(&p).unwrap_err();
+        assert!(format!("{err:#}").contains("timeout_secs"), "{err:#}");
     }
 
     #[test]
