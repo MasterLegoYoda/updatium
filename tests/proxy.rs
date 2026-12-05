@@ -124,9 +124,10 @@ async fn check_and_update(home: &Path) {
     let engine = Engine::new(Some(home)).unwrap();
     let reports = engine.check(None).await.unwrap();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].latest.as_deref(), Some("1.2.3"), "{:?}", reports[0]);
+    assert_eq!(reports[0].latest.as_deref(), Some("v1.2.3"), "{:?}", reports[0]);
     let report = engine.update("demo", &UpdateOpts::default()).await.unwrap();
     assert!(report.failed.is_none(), "{report:?}");
+    assert_eq!(report.to.as_deref(), Some("v1.2.3"), "{report:?}");
     assert_eq!(std::fs::read(home.join("state/Applications/demo.AppImage")).unwrap(), ASSET);
 }
 
