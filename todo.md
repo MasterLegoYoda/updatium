@@ -1,0 +1,274 @@
+# Updatium improvement backlog
+
+Scope: findings and improvement areas identified during the repository review. This is not an exhaustive code or security audit. Confirmed defects, inspection findings, and areas requiring investigation are distinguished below.
+
+## Open priorities after reassessment
+
+The original correctness defects are fixed. Keep the completed checklist below
+as implementation history; the remaining work is focused hardening, not a
+reopening of those fixes.
+
+### P1 — Intelligent, reusable artifact filename handling
+
+Generic GitHub onboarding currently pins the selected AppImage's exact filename.
+Versioned filenames therefore require manual edits on later releases. Replace
+that limitation with an explainable selection rule that survives version changes
+without silently changing platform, architecture, or build flavor.
+
+- [ ] Recognize common CPU architecture aliases using token-aware matching, including `x86_64`/`amd64`/`x64` and `aarch64`/`arm64`; distinguish 32-bit x86 and ARM variants rather than conflating them with 64-bit builds.
+- [ ] Recognize OS/platform markers such as Linux, Windows, and macOS/Darwin, including target triples; distinguish relevant ABI/runtime variants such as GNU versus musl instead of treating every matching CPU as compatible.
+- [ ] Separate release-version tokens from stable application, platform, architecture, extension, and build-flavor components. Support optional `v` prefixes, separators, and date/build-style versions without wildcarding unrelated digits in application names or platform identifiers.
+- [ ] Generate a reusable artifact selector from the confirmed asset and release metadata rather than an exact versioned filename. Preserve explicit user/recipe overrides and show the resulting rule before saving it.
+- [ ] Preserve meaningful variants such as CPU/GPU, CUDA, AVX, debug/release, and portable/installer packages. Ask for a choice when those variants cannot be inferred safely; never silently switch variants across releases.
+- [ ] Exclude checksum/signature sidecars, source archives, debug symbols, and unsupported installer formats from automatic executable suggestions; keep actual archive/install-shape support explicit.
+- [ ] Treat absent or contradictory platform information as uncertainty. Explain suggestions and reject incompatible or ambiguous selections instead of choosing the first asset or broadening the rule until something matches.
+- [ ] Use the same selection semantics during onboarding, validation, checking, and updating so a confirmed preview agrees with the artifact actually installed. Continue supporting maintained recipe filters.
+- [ ] Provide a reviewed way to replace existing exact-filename onboarding rules; do not silently rewrite hand-authored filters.
+- [ ] Add focused regression coverage across consecutive releases, architecture aliases, OS/ABI variants, uppercase extensions, version-like digits in names, missing metadata, multiple matching builds, and upstream naming changes. Verify both the onboarding preview and a subsequent update with a changed versioned filename.
+- [ ] Update onboarding guidance and the product-improvement checklist only after reusable selection works end to end.
+
+**Acceptance example:** after confirming `Example-1.2.3-linux-x86_64.AppImage`,
+the next release's `Example-1.2.4-linux-x86_64.AppImage` is selected without
+editing configuration; ARM, Windows, and unrelated build variants are not.
+If a naming change makes the selection uncertain, stop with an actionable
+diagnostic rather than installing a guessed artifact.
+
+### P2 — Updatium self-update
+
+Add an explicit self-update workflow. The current distribution is source-based
+and prebuilt binaries are deferred, so the initial workflow must work with the
+existing source-build model rather than depend on unpublished release assets.
+This is a planned capability, not an implemented command.
+
+- [ ] Define a trusted upstream source and version/revision-selection policy, with an explicit override for deliberate custom builds. Resolve the selected source to a specific revision and show it before executing build code.
+- [ ] Offer a non-mutating preview/check and explicit confirmation for applying an update; distinguish an already-current build from an unknown build identity rather than relying only on an unchanged package version string.
+- [ ] Fetch and build in an isolated checkout with the lockfile honored. Do not modify the user's working checkout, discard local changes, or accidentally select unrelated build artifacts from an inherited target directory.
+- [ ] Check required tools and destination permissions, report build/download failures clearly, and never invoke privilege escalation implicitly. Explain when an externally managed installation must be upgraded through its owner instead.
+- [ ] Identify and display the actual executable being replaced, accounting for PATH copies and symlinks. Validate the candidate executable before activation, then atomically replace the intended binary on the same filesystem while preserving the previous working binary until activation succeeds.
+- [ ] Serialize concurrent self-updates and define interaction with running updates, TUI sessions, and scheduled jobs. Preserve application configuration, state, and managed installations; do not assume new and old processes can safely share arbitrary future schemas.
+- [ ] Document source-code execution trust, revision/channel selection, interruption behavior, recovery, and configuration/database compatibility limits. Do not claim binary rollback also rolls back state or application changes.
+- [ ] Add isolated verification for a successful self-update, an already-current revision, failed builds, invalid candidates, unwritable destinations, and failed activation. Prove that failures leave the existing executable runnable and user state untouched.
+- [ ] Document installation provenance and the new workflow. If prebuilt distribution is added later, verify artifact integrity before activation and retain the source-build path where supported.
+
+**Success:** a source-installed Updatium can deliberately upgrade its own
+executable without a manual checkout/build/install sequence, while failure
+preserves the existing executable and does not reset application state.
+
+### P2 — Complete uninstall lifecycle
+
+A conservative `updatium uninstall` already exists: it previews and removes only
+fingerprint-matching files, binary links, and desktop entries recorded in the
+ownership manifest, clears installed state when the managed tree is provably
+gone, and retains configuration, history, caches, snapshots, and application
+data. It cannot reverse package-manager or external-installer effects, requires
+the app configuration to still exist, and has no TUI action. Extend that command
+into a complete, provider-aware removal workflow; keep the existing preview and
+ownership checks rather than adding a second removal pipeline.
+
+- [ ] Define explicit removal scopes: managed files and integration, provider-level uninstall, and optional local-forget (configuration, database rows, caches, retained snapshots, history). Require an explicit selection for each scope; never infer provider removal from configuration alone.
+- [ ] Add an optional removal hook per install/provider shape (for example `uninstall_cmd`/`remove_cmd`) with argument substitution, rendered argv in the preview, timeout and output bounds, nonzero-exit reporting, and no implicit privilege escalation. Extend the external-installer protocol with an `uninstall` verb declared in `describe`.
+- [ ] Make removal work without `apps.d` configuration, for example after `untrack`, by relying on persisted ownership and install-target data. Alternatively, fold untrack and uninstall into one reviewed operation; do not require restoring configuration merely to uninstall.
+- [ ] Record enough provider identity for each shape to support removal: apt package name and remove-versus-purge choice, Flatpak refs and system/user scope, the `.deb` package identity (currently not recorded), AppImage path, managed archive/dir tree, external install directory, and source-build checkout. Preserve adopted, external, or unknown installations unless an explicit supported hook claims them.
+- [ ] Before any destructive provider command, define and persist a pending-removal marker under the same app lock used by updates. Interlock with pending updates, approvals, rollback, and active TUI sessions; on partial failure keep installed state and ownership evidence, report exactly what remains, and make retries idempotent.
+- [ ] Ensure every new removal path preserves the existing ownership-proof integration cleanup for desktop entries and binary links, including entries created during installation and through the desktop command; still refuse foreign, legacy, or fingerprint-mismatched targets and do not delete unowned parent directories.
+- [ ] Preserve auditability and make irreversibility explicit: keep events/history by default, and require stronger confirmation before local-forget drops configuration, known versions, ownership evidence, or retained rollback snapshots.
+- [ ] Expose the workflow in CLI and TUI with JSON output and meaningful exit statuses; distinguish uninstall from untrack, cleanup, and rollback in help, previews, and the README. Recheck preview and applied scope under lock as the existing removal contract requires.
+- [ ] Add isolated coverage for every install/provider shape, absent or malformed ownership manifests, modified/foreign files and links, missing configuration, pending or concurrent updates, hook failure/timeout/nonzero exit, interrupted and repeated removal, partial state clearing, JSON output, and TUI confirmation. Prove unselected scopes remain untouched.
+
+**Success:** a user can remove an app's managed installation and, where the
+provider exposes a supported removal operation, its package-manager or plugin
+effects through one reviewed workflow, optionally forgetting local configuration
+and state. Partial failures leave accurate state and actionable recovery instead
+of silently claiming removal.
+
+### P1 — Bound installed-version probes
+
+Installed-version probes use asynchronous subprocesses with a three-second
+deadline and a 64 KiB limit per output stream. Failures report unknown state
+without substituting recorded versions. Termination is requested for timed-out
+or excessive-output direct children, followed by a bounded reap attempt;
+descendants are not terminated.
+
+- [x] Give installed-version probes a finite deadline and bounded stdout/stderr capture, reusing existing subprocess execution patterns where practical.
+- [x] Ensure probe execution does not block the TUI event loop or an async runtime worker while waiting for a subprocess.
+- [x] On timeout or excessive output, report the installed version as unknown with an actionable diagnostic; do not silently fall back to stale recorded state.
+- [x] Terminate and reap timed-out probe processes; define the treatment of descendants explicitly.
+- [x] Add focused coverage for stalled and excessive-output probes, plus successful and failed probes, proving other apps can still be reported.
+- [x] Update the README's probe execution contract and verify the affected CLI and interactive TUI behavior.
+
+### P2 — Recovery hardening before unattended use
+
+Reported failures after build, installer, or apply work starts now retain the
+pending marker, preventing an ordinary retry from repeating uncertain effects.
+Timeout cleanup requests direct-child termination and waits up to one second to
+reap it. Descendants, detached processes, and abrupt parent death remain outside
+that guarantee; the README describes the required inspection before retry.
+
+The database records installed version and sometimes target path, but does not
+persist publication contents, plugin executable hints, or integration config.
+Automatic integration-only replay could therefore select a different target;
+manual repair or an explicitly forced installer retry remains necessary.
+
+- [x] Investigate subprocess ownership and cancellation across interruption, including descendants that may keep modifying files after the app lock is released; implement a bounded lifecycle where feasible or retain explicit limits where it is not.
+- [x] Evaluate whether failed desktop/symlink integration can be retried without rerunning a successful installer; choose a design only after checking the stored information and installer contracts.
+- [x] Exercise isolated representative command and installer-plugin fixtures after partial failure; both can repeat side effects on forced retry.
+- [ ] Before enabling unattended bulk updates, exercise the actual deployment's configured commands and plugins after partial failure; fixture results do not establish their repeatability.
+
+Power-loss durability is outside the current process-interruption guarantee.
+Do not claim it without a separate design and appropriate verification.
+
+### P2 — Provider-specific version policy
+
+Apt update decisions use Debian version ordering, including epoch, revision,
+and `~` rules. Flatpak branches are distinct refs, not ordered versions: a
+check matching multiple branches fails until `branch_regex` selects one. Mixed
+SemVer-like and natural-order classes now produce an actionable error instead
+of an arbitrary selection. GitHub and source-build preserve upstream tags;
+source-build applies `ref_regex` to both Git and GitHub results.
+
+- [x] Evaluate native/provider-specific comparison where update decisions depend on package-manager version semantics; cover concrete epoch, revision, or branch cases before changing the shared comparator.
+- [x] Evaluate whether mixed comparison classes should produce an actionable diagnostic rather than relying solely on users to configure provider filters.
+- [x] Keep each configured app's release format constrained where possible, preserving the original tag passed to fetch and apply operations.
+
+## Completed initial-review work
+
+The checked items below remain completed. Their original priorities are retained
+for historical context, not as current open blockers.
+
+## P0 — Installed-state correctness
+
+### Track-only updates must not claim an installation occurred
+
+Original defect, now fixed: reproduced through the CLI with a `command` provider lacking `apply_cmd`.
+
+- [x] Keep the installed version unchanged when no installation or apply operation runs.
+- [x] Apply the same rule to command, apt, Flatpak, and external-provider track-only paths.
+- [x] Keep observed release information separate from installed state; if acknowledging a release is desirable, model it separately rather than calling it installed.
+- [x] Make update reports distinguish an actual installation from a track-only observation.
+- [x] Add regression coverage proving a track-only update cannot replace an installed-version probe result or hide an outstanding update.
+
+Previously, track-only paths recorded the target as installed; a CLI scenario changed the reported installed version from `1.0.0` to `2.0.0` without executing an apply command. Track-only updates now leave installed state unchanged.
+
+## P1 — Release selection
+
+### Handle common version-tag formats correctly
+
+Original defect, now fixed: the CLI selected `v1.0.0-rc.1` as newer than installed `v1.0.0`.
+
+- [x] Define supported version formats and normalize conventional SemVer tag prefixes for comparison without changing the original tag used for fetching or applying a release.
+- [x] Ensure stable releases sort above their prereleases for supported SemVer formats.
+- [x] Preserve numeric ordering for source-build tags such as `b999` and `b1234` and for date-like versions.
+- [x] Check comparator consistency across mixed strict-SemVer and fallback inputs, including transitivity; pair-dependent comparison rules need explicit coverage.
+- [x] Add behavioral regression cases for prefixed prereleases, build metadata, mixed formats, and numeric tags.
+- [x] Document provider-specific limits: natural ordering is not automatically equivalent to every package manager's version semantics.
+
+Previously, `src/version.rs` used SemVer only when both inputs parsed strictly, and otherwise used natural ordering. Version formats now have a consistent comparison class, with prefixed SemVer tags normalized for comparison.
+
+## P1 — Recoverable installation publication
+
+### Retain a usable installation across failed cutovers
+
+Managed directories and external source-install directories now use a Linux
+atomic exchange. AppImages use an atomic file rename at the same filename.
+
+- [x] Replace the delete-then-rename publication sequence with a recoverable cutover that retains the previous installation until activation succeeds.
+- [x] Define recovery behavior for interruption before, during, and after activation.
+- [x] Ensure failed activation restores or preserves the previous usable installation.
+- [x] Add failure-path regression coverage asserting installed files remain usable when activation fails.
+- [x] Review the other publication paths, including external source-install directories and AppImages, for equivalent recovery guarantees.
+
+Recovery, filesystem limitations, and the completion contract are documented in the README.
+
+### Define completion and partial-failure semantics
+
+Installation and state recording are distinguished from post-install integration;
+pending operations surface uncertain state and require an explicit retry.
+
+- [x] Decide which operations constitute successful installation versus optional integration work, such as desktop-entry creation.
+- [x] Align installed state, history events, warnings, and command exit status with that definition.
+- [x] Cover a successful file installation followed by desktop-entry failure: report the installed version accurately without implying the whole operation was rolled back.
+- [x] Make symlink conflicts explicit as partial integration failures while retaining the existing protection for foreign files.
+- [x] Review the ordering of filesystem publication and database writes; define how the next invocation reconciles an interrupted operation.
+
+## P2 — Installed-version reconciliation
+
+Explicit probes now provide fresh observations; recorded installs remain
+historical, and known missing installation targets are reported as unknown.
+
+- [x] Define how Updatium detects installations changed, removed, upgraded, or downgraded outside Updatium after its first successful update.
+- [x] Decide when an explicit installed-version probe should refresh recorded state rather than being ignored indefinitely.
+- [x] Distinguish unknown, observed, and recorded installed versions if needed to avoid presenting stale state as verified fact.
+- [x] Cover out-of-band changes and missing installation targets once the reconciliation policy is chosen.
+- [x] Document the policy and its cost, especially for expensive probes or package-manager calls.
+
+Probe precedence, checkout inference, target-existence limits, and retry behavior
+are documented in the README.
+
+## P2 — Resource usage
+
+### Avoid loading large assets into memory for digest verification
+
+Downloaded assets are now hashed incrementally with a fixed-size read buffer.
+
+- [x] Compute SHA-256 incrementally from a file reader rather than reading the entire download into a byte vector.
+- [x] Preserve digest mismatch behavior and verification history.
+- [x] Verify the streaming path with matching and mismatching digests and a representative large asset.
+
+### Review redundant artifact reads
+
+Publication only needs matching paths; script integrity hashing and snapshots
+still require the collected file contents.
+
+- [x] Inspect whether artifact collection needs file contents for publication callers.
+- [x] Avoid retaining artifact bytes solely to obtain file paths when publication subsequently copies those files from disk.
+- [x] Preserve existing matching and executable-permission behavior.
+
+## P2 — Architecture and maintainability
+
+- [x] Keep the provider/installer separation; avoid introducing a second installation pipeline for new integrations.
+- [x] Review provider-specific dispatch in `Engine::pipeline` before adding more provider kinds. Move responsibilities only where doing so removes real coupling; do not replace straightforward code with speculative abstractions.
+- [x] Consolidate installation finalization where practical so state updates, history, warnings, and desktop integration share one explicit success contract.
+- [x] Remove the unused `tail` helper in `src/exec.rs` if it is obsolete, or connect it to its intended consumer if genuinely required.
+
+The engine retains explicit dispatch for distinct built-in apply operations;
+moving these into check-only providers would couple discovery to installation.
+Registered installers now share one outcome-finalization path.
+
+## P2 — Concurrency and interruption review
+
+Same-app updates and approvals share an advisory lock; engine downloads are
+isolated by app ID. Archive stages are independently owned. Recovery limits,
+including surviving subprocesses and shared external paths, are in the README.
+
+- [x] Establish whether simultaneous CLI/TUI update invocations can modify the same app's checkout, staging directory, download, or installed state.
+- [x] If same-app mutations are not already serialized, define and enforce the smallest appropriate locking boundary.
+- [x] Review stale staging directories and interrupted operations; specify safe recovery without deleting another active operation's files.
+- [x] Exercise one focused concurrent or interrupted-update scenario after identifying the actual guarantees and gaps.
+
+## P1 — ZIP extraction permissions
+
+- [x] Fix ZIP entry mode handling: `ZipFile::unix_mode()` is already a mode;
+  extraction now applies its permission bits without shifting them a second time.
+
+## P2 — Documentation and verification
+
+- [x] Update the README alongside fixes to track-only behavior, version ordering, installation recovery, and completion semantics.
+- [x] State which install shapes support rollback or recovery and which delegate responsibility to an external command or plugin.
+- [x] Add focused regression tests for the reproduced state and release-selection defects and the identified publication failure paths.
+- [x] Retain the existing integration coverage for installation, digest rejection, and source-build approval transitions.
+- [x] Verify affected CLI JSON reports and exit statuses through actual isolated invocations; verify the interactive TUI when its behavior changes.
+
+## Review evidence and limits
+
+### Latest independent reassessment
+
+- The development binary built successfully with `cargo build --bin updatium`.
+- Both original CLI scenarios were rerun in temporary `--home` directories: stable `v1.0.0` correctly wins over its release candidate; a track-only update leaves installed `1.0.0` unchanged and `2.0.0` outstanding.
+- All 40 focused tests passed: 8 engine integration tests, 7 version tests, 16 installer tests, and 9 integration tests across `track_only`, `version_selection`, `completion`, `engine_locking`, and `large_digest`.
+- The exercised regressions include process interruption, failed state commits, concurrent operations, integration failures, and digest rejection.
+- No real software was updated. No full test suite, power-loss simulation, or security audit was performed. Interactive TUI behavior was not re-exercised during this reassessment.
+
+### Earlier implementation verification
+
+- The implementation pass reported successful isolated CLI JSON checks and interactive TUI track-only and partial-integration flows.
+- The initial review exercised CLI help and the empty TUI frame and reproduced the two original CLI defects before they were fixed.
