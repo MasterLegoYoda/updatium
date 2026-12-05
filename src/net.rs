@@ -21,13 +21,15 @@ pub fn build_client_with_proxy(proxy: Option<&str>) -> Result<reqwest::Client> {
         anyhow::ensure!(
             matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
                 && url.host_str().is_some()
-                && (url.port_or_known_default().is_some() || matches!(url.scheme(), "socks5" | "socks5h"))
+                && (url.port_or_known_default().is_some()
+                    || matches!(url.scheme(), "socks5" | "socks5h"))
                 && matches!(url.path(), "" | "/")
                 && url.query().is_none()
                 && url.fragment().is_none(),
             "proxy must be an http, https, socks5 or socks5h URL with a host and port"
         );
-        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?);
+        builder = builder
+            .proxy(reqwest::Proxy::all(proxy).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?);
     }
     builder.build().context("building HTTP client")
 }
@@ -65,18 +67,26 @@ fn sanitize_filename(name: &str) -> String {
 async fn lock_downloads(dir: &Path) -> Result<std::fs::File> {
     let dir = dir.to_owned();
     tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-        let file = std::fs::File::open(&dir)
-            .with_context(|| format!("opening {}", dir.display()))?;
-        file.lock().with_context(|| format!("locking {}", dir.display()))?;
+        let file =
+            std::fs::File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", dir.display()))?;
         Ok(file)
-    }).await.context("joining download lock task")?
+    })
+    .await
+    .context("joining download lock task")?
 }
 
 fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
     let mut values = headers.get_all(reqwest::header::ETAG).iter();
     let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() || value.len() < 2 || !value.starts_with('"')
-        || !value.ends_with('"') || value[1..value.len() - 1].bytes().any(|b| b == b'"' || b < 0x21 || b == 0x7f)
+    if values.next().is_some()
+        || value.len() < 2
+        || !value.starts_with('"')
+        || !value.ends_with('"')
+        || value[1..value.len() - 1]
+            .bytes()
+            .any(|b| b == b'"' || b < 0x21 || b == 0x7f)
     {
         return None;
     }
@@ -86,11 +96,15 @@ fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
 fn content_range(headers: &reqwest::header::HeaderMap) -> Option<(u64, u64, u64)> {
     let mut values = headers.get_all(reqwest::header::CONTENT_RANGE).iter();
     let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() { return None; }
+    if values.next().is_some() {
+        return None;
+    }
     let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
     let (start, end) = range.split_once('-')?;
     let (start, end, total) = (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
-    if start > end || end >= total { return None; }
+    if start > end || end >= total {
+        return None;
+    }
     Some((start, end, total))
 }
 
@@ -165,7 +179,11 @@ async fn download_inner(
     let key = hex::encode(Sha256::digest(url.as_str().as_bytes()));
     let tmp_path = downloads_dir.join(format!(".download-{key}.part"));
     let meta_path = downloads_dir.join(format!(".download-{key}.etag"));
-    let mut cleanup = PartialCleanup { data: tmp_path.clone(), metadata: meta_path.clone(), retain: false };
+    let mut cleanup = PartialCleanup {
+        data: tmp_path.clone(),
+        metadata: meta_path.clone(),
+        retain: false,
+    };
     let saved = std::fs::read_to_string(&meta_path).ok().and_then(|etag| {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(reqwest::header::ETAG, etag.parse().ok()?);
@@ -180,9 +198,12 @@ async fn download_inner(
         cleanup.retain = true;
     }
 
-    let mut request = http.get(url.clone()).header(reqwest::header::ACCEPT_ENCODING, "identity");
+    let mut request = http
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity");
     if let Some((etag, offset)) = &saved {
-        request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"))
+        request = request
+            .header(reqwest::header::RANGE, format!("bytes={offset}-"))
             .header(reqwest::header::IF_RANGE, etag);
     }
     let mut resp = request.send().await.with_context(|| format!("GET {url}"))?;
@@ -193,7 +214,8 @@ async fn download_inner(
             && strong_etag(resp.headers()).as_ref() == Some(etag)
         {
             if let Some((start, end, total)) = content_range(resp.headers()) {
-                if start == *size && end == total - 1
+                if start == *size
+                    && end == total - 1
                     && resp.content_length().is_none_or(|len| len == total - start)
                 {
                     offset = *size;
@@ -206,15 +228,22 @@ async fn download_inner(
             // A 200 response already contains a complete replacement. Other
             // responses (including malformed 206 and 416) require a fresh GET.
             if resp.status() != reqwest::StatusCode::OK {
-                resp = http.get(url.clone()).header(reqwest::header::ACCEPT_ENCODING, "identity")
-                    .send().await.with_context(|| format!("GET {url}"))?;
+                resp = http
+                    .get(url.clone())
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .send()
+                    .await
+                    .with_context(|| format!("GET {url}"))?;
             }
         }
     }
     if offset == 0 && resp.status() != reqwest::StatusCode::OK {
         bail!("GET {url} failed: HTTP {}", resp.status());
     }
-    if resp.headers().get_all(reqwest::header::CONTENT_ENCODING).iter()
+    if resp
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
         .any(|value| value.as_bytes() != b"identity")
     {
         cleanup.retain = false;
@@ -245,7 +274,8 @@ async fn download_inner(
             }
         }
         file
-    }.with_context(|| format!("opening {}", tmp_path.display()))?;
+    }
+    .with_context(|| format!("opening {}", tmp_path.display()))?;
     let mut stream = resp.bytes_stream();
     let mut total = offset;
     let mut last_report = None;
@@ -256,9 +286,12 @@ async fn download_inner(
             cleanup.retain = false;
             bail!("download of {url} exceeded max_download_mb cap or declared length");
         }
-        file.write_all(&chunk).with_context(|| format!("writing {}", tmp_path.display()))?;
+        file.write_all(&chunk)
+            .with_context(|| format!("writing {}", tmp_path.display()))?;
         total = next;
-        if last_report.is_none_or(|last: std::time::Instant| last.elapsed() >= Duration::from_millis(100)) {
+        if last_report
+            .is_none_or(|last: std::time::Instant| last.elapsed() >= Duration::from_millis(100))
+        {
             progress(total, total_length);
             last_report = Some(std::time::Instant::now());
         }
@@ -270,8 +303,11 @@ async fn download_inner(
     progress(total, total_length);
     drop(file);
 
-    let final_name = url.path_segments().and_then(|segs| segs.rev().find(|s| !s.is_empty()))
-        .map(sanitize_filename).unwrap_or_else(|| "download.bin".into());
+    let final_name = url
+        .path_segments()
+        .and_then(|segs| segs.rev().find(|s| !s.is_empty()))
+        .map(sanitize_filename)
+        .unwrap_or_else(|| "download.bin".into());
     let dest = downloads_dir.join(final_name);
     std::fs::rename(&tmp_path, &dest)
         .with_context(|| format!("renaming into {}", dest.display()))?;

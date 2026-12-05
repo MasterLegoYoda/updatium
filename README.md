@@ -75,7 +75,145 @@ cargo build                 # debug binary: target/debug/updatium
 cargo build --release       # optimized binary: target/release/updatium
 ```
 
-### Upgrade an existing installation
+### Self-update
+
+`updatium self-update` previews an update of Updatium itself and, with `--yes`,
+replaces the executable that is running the command. The default
+`source = "auto"` prefers a digest-verified GitHub release asset and falls back
+to an isolated source build when no eligible release asset can be used. Preview
+is the default; `--check` makes it explicit and never downloads an archive or
+builds:
+
+```bash
+updatium self-update --check
+updatium self-update --yes
+updatium self-update --json --check
+updatium self-update --source binary --yes
+updatium self-update --source git --yes
+```
+
+The trusted default is `https://github.com/MasterLegoYoda/updatium.git` and
+the releases published from that repository. Configure a fork, a GitHub
+Enterprise API, or a deliberate custom build in the global config:
+
+```toml
+[self_update]
+source = "auto"          # auto | binary | git
+repo_url = "https://github.com/MasterLegoYoda/updatium.git"
+ref = "HEAD"             # source build: branch, tag, HEAD, or full commit
+github_repo = "MasterLegoYoda/updatium"  # owner/name; derived when omitted
+api_base = "https://api.github.com"      # or https://ghe.example/api/v3
+asset = "updatium-linux-{arch}.tar.gz"   # {arch} and {os}
+include_prereleases = false
+allow_insecure_http = false              # trusted local endpoint only
+timeout_secs = 3600                      # isolated cargo build deadline
+```
+
+`--source` overrides the mode for one invocation. `--repo-url` and `--ref`
+override the configured source and revision; an explicit `--ref` always selects
+source mode. `--allow-downgrade` permits a release that is behind, diverged
+from, or not comparable to the running build. It does not bypass digest,
+archive, candidate, or activation validation.
+
+Release mode selects the newest non-draft release (skipping prereleases unless
+`include_prereleases = true`), requires one exact asset for Linux on the host
+architecture (`x86_64` or `aarch64`), and requires a SHA-256 digest from the
+GitHub API or an adjacent `<asset>.sha256` sidecar. It downloads the archive,
+verifies the digest (and the asset size when the API provides it), and extracts
+only a root-level regular `updatium` member. A missing
+release, asset, digest, or API context makes `--source binary` fail without
+touching the executable; `auto` warns and falls back to a source build. A
+downloaded asset that fails candidate validation fails without replacing the
+executable.
+
+When the release metadata identifies its revision, the running executable's
+embedded revision is compared before download. Otherwise the downloaded
+candidate's `build-info` (or, failing that, the release metadata) is compared
+before replacement. A release that is older than, diverged from, or not
+comparable to the running build is blocked rather than installed. This is
+intentional for development builds: a release built from `main` can be older
+than the local checkout. Use `--source git` to build and install the selected
+source explicitly, or `--allow-downgrade` if replacing with an older release is
+truly intended.
+
+Source mode also requires `git`, Cargo, Rust 1.90 or newer, and a C compiler.
+Plain `http://`, `git://`, and relative source paths are refused; use HTTPS,
+SSH, `file://`, or an absolute local path for a deliberate custom build. A
+custom source or revision is labeled in the preview. `ref` is resolved with
+`git ls-remote` to a full commit and shown before any build code runs. The
+preview also reports the running binary's embedded revision and dirty marker,
+the exact destination, PATH copies and symlink resolutions, destination
+writability, pending application updates, and for release mode the selected
+tag, asset, digest, and revision relation.
+
+A source build embeds its Git revision plus a dirty-tree marker; release builds
+publish the same provenance, and `updatium --json build-info` exposes it. An
+update is reported as already current only when that revision equals the
+selected commit and the build was clean. Builds without embedded provenance,
+and dirty local builds, are reported as unknown identity rather than being
+treated as current because the package version string happens to match.
+
+Applying an update:
+
+1. Takes an exclusive operation lock. Application updates and interactive TUI
+   sessions hold a shared lock, so self-update refuses while they are running;
+   a pending or interrupted application update also blocks it. Concurrent
+   self-updates fail fast with an actionable message. Scheduled `check` runs
+   may continue because they do not replace files.
+2. Re-checks the destination under the lock. Release mode downloads into a
+   fresh temporary directory under the cache, verifies the published digest,
+   and extracts the binary; source mode fetches the exact resolved commit into
+   a fresh checkout and builds with
+   `cargo build --release --locked --bin updatium` into a fresh target
+   directory. The user's checkout and any inherited target directory are not
+   used. Release mode does not require a Rust toolchain.
+3. Validates that the candidate is a nonempty executable whose `--version`
+   identifies as Updatium. Release candidates must resolve to a source
+   revision from the asset's `build-info` or the release metadata; the
+   revision relation is checked again before replacement. A release candidate
+   that is not provably newer is refused unless `--allow-downgrade` was given.
+4. Copies the current executable to a hidden `.<binary>.updatium-previous`
+   sibling, writes the candidate to the same directory, atomically renames it
+   into place, and runs the installed destination's `--version`. If that
+   post-activation check fails, the previous binary is restored atomically.
+
+The previous binary is preserved until activation validates. An interruption
+before replacement leaves the old executable intact. An interruption after the
+rename leaves the already-validated new executable and the hidden backup for
+manual recovery; a crash may also leave `.updatium-candidate-*`,
+`.updatium-new-*` staging files and an isolated download/build directory under
+the cache. Inspect them before removing anything. Permission bits are
+preserved; extended attributes and file capabilities are not. Power-loss
+durability is not claimed.
+
+Self-update replaces only the displayed target. Another copy earlier on `PATH`
+or a service's `ExecStart` is not changed; update those separately. It does not
+modify application configuration, state, managed installations, or application
+data, and it does not run the new binary against the state database. Apply
+attempts append `self_update_ok` or `self_update_failed` to the existing event
+history when the state database is present; they do not change application
+installation state. The new binary may create missing SQLite tables on its next
+ordinary invocation, but there is no general cross-version schema migration or
+compatibility guarantee.
+Replacing the binary does not roll back configuration, database state, or
+application changes; restore matching backups if a revision must be reversed.
+Review release notes before applying an update.
+
+The release workflow publishes statically linked
+`updatium-linux-{x86_64,aarch64}.tar.gz` assets and `.sha256` sidecars for
+commits pushed to `main` or `master`. Each archive contains a root `updatium`
+plus `LICENSE` and embeds the pushed commit as its build revision. Release mode
+verifies the published digest before extraction. A release is not assumed to
+be newer: the revision comparison above is the guard against replacing a newer
+development build. If no eligible release exists yet, `auto` falls back to the
+source path.
+
+### Upgrade an existing installation manually
+
+Routine release and source installations can use `self-update` above. Use the
+manual procedure when you need a different prefix or copy, cannot satisfy the
+download, build, or permission checks, or deliberately want to control each
+step.
 
 1. Choose the newer source revision deliberately and read its release notes for
    configuration or state changes. Find the binary currently used with
@@ -357,7 +495,7 @@ claim that it was installed. A track-only update exits successfully.
 |---|---|---|
 | Config (`config.{toml,yaml,yml,json}`, `apps.d/`, `providers.d/`) | `$XDG_CONFIG_HOME/updatium/` | |
 | State (`state.db`, `installs/`, `src/`, `script-snapshots/`) | `$XDG_DATA_HOME/updatium/` | |
-| Cache (`downloads/`) | `$XDG_CACHE_HOME/updatium/downloads/` | |
+| Cache (`downloads/`, temporary `self-update/` downloads and builds) | `$XDG_CACHE_HOME/updatium/` | |
 | Desktop entries | `~/.local/share/applications/` | |
 
 Set `UPDATIUM_HOME=<dir>` or pass `--home <dir>` to relocate everything under
@@ -378,7 +516,28 @@ notify_cmd = []                  # argv; JSON summary piped to stdin; empty = of
 [github]
 token_cmd = []                   # argv whose stdout line 1 is a PAT;
                                  # falls back to $GITHUB_TOKEN; never stored plaintext
+
+[self_update]
+source = "auto"                  # auto | binary | git
+repo_url = "https://github.com/MasterLegoYoda/updatium.git"
+ref = "HEAD"                     # source build: branch, tag, HEAD, or commit
+github_repo = "MasterLegoYoda/updatium"  # owner/name; derived if omitted
+api_base = "https://api.github.com"      # or a GitHub Enterprise API
+asset = "updatium-linux-{arch}.tar.gz"   # {arch} and {os}
+include_prereleases = false
+allow_insecure_http = false      # trusted local API/asset endpoint only
+timeout_secs = 3600              # isolated cargo build deadline
 ```
+
+`self_update.source` selects `auto` (prefer a verified release, then fall back
+to source), `binary` (require a verified release), or `git` (always build).
+`repo_url` and `ref` control source builds; `github_repo`, `api_base`, and
+`asset` control release selection. `github_repo` is required when `repo_url` is
+not a GitHub URL. `--source`, `--repo-url`, and `--ref` override these settings
+for one invocation. GitHub tokens are used for API requests; asset downloads
+use the advertised browser URL without an Authorization header, so binary mode
+expects publicly downloadable release assets. Use source mode for a private
+repository.
 
 ## App files `apps.d/<id>.toml`
 
@@ -639,6 +798,9 @@ updatium add <id> --provider <p> [--edit] [--format toml|yaml|json]
 updatium list [--json]
 updatium check [ids...|--all] [--json]     # default: all enabled
 updatium update (<id>|--all) [--yes] [--dry-run] [--force]
+updatium self-update [--check] [--yes] [--source auto|git|binary]
+                       [--repo-url <url>] [--ref <ref>] [--allow-downgrade]
+updatium build-info [--json]
 updatium unpin <id>
 updatium untrack <id> [--yes]
 updatium uninstall <id> [--yes]
@@ -710,6 +872,15 @@ Updatium process is using them before removing them.
 * **Symlink hygiene** — `~/.local/bin` entries are replaced only when they are
   our own symlinks pointing into this app's install tree; foreign files are
   never overwritten (reported as conflicts).
+* **Self-update trust** — release mode trusts the configured GitHub API for
+  release metadata and requires a SHA-256 digest, a matching asset size when
+  provided, and a root-level regular `updatium` archive member; it also validates the candidate
+  executable and compares source revisions before activation. Source mode
+  executes build scripts, build dependencies, and compiler code from the
+  selected revision. Use only trusted HTTPS/SSH sources, API endpoints, and
+  revisions, and review the resolved commit in the preview. Activation
+  replaces only the displayed executable; it does not migrate state or escalate
+  privileges.
 * **Secrets** — GitHub tokens come from `token_cmd` stdout or env at runtime;
   never persisted.
 

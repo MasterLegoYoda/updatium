@@ -71,16 +71,33 @@ async fn full_appimage_lifecycle() {
 
     // Real update installs the appimage + desktop + state.
     let progress = std::sync::Mutex::new(Vec::new());
-    let rep = e.update_with_progress("demo", &UpdateOpts::default(), &|event| {
-        progress.lock().unwrap().push(event);
-    }).await.unwrap();
+    let rep = e
+        .update_with_progress("demo", &UpdateOpts::default(), &|event| {
+            progress.lock().unwrap().push(event);
+        })
+        .await
+        .unwrap();
     let progress = progress.into_inner().unwrap();
-    assert!(matches!(progress.first(), Some(UpdateProgress::Stage("Checking for updates"))));
-    let stages: Vec<_> = progress.iter().filter_map(|event| match event {
-        UpdateProgress::Stage(stage) => Some(*stage),
-        _ => None,
-    }).collect();
-    assert_eq!(stages, ["Checking for updates", "Downloading", "Verifying", "Installing"]);
+    assert!(matches!(
+        progress.first(),
+        Some(UpdateProgress::Stage("Checking for updates"))
+    ));
+    let stages: Vec<_> = progress
+        .iter()
+        .filter_map(|event| match event {
+            UpdateProgress::Stage(stage) => Some(*stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "Checking for updates",
+            "Downloading",
+            "Verifying",
+            "Installing"
+        ]
+    );
     assert!(progress.iter().any(|event| matches!(event, UpdateProgress::Download { downloaded, total: Some(total) } if *downloaded > 0 && downloaded == total)));
     assert!(rep.failed.is_none(), "{rep:?}");
     let installed_path = home
@@ -137,34 +154,74 @@ async fn update_policy_controls_checks_and_target_selection() {
     let (base, _guard) = common::spawn().await;
     let home = tempfile::tempdir().unwrap();
     let configure = |policy: &str| {
-        write_app(home.path(), "demo", &format!("{}\n[policy]\n{policy}\n", GH_APP_TMPL.replace("{base}", &base)));
+        write_app(
+            home.path(),
+            "demo",
+            &format!(
+                "{}\n[policy]\n{policy}\n",
+                GH_APP_TMPL.replace("{base}", &base)
+            ),
+        );
     };
     let e = engine(home.path());
-    let dry = UpdateOpts { dry_run: true, ..Default::default() };
+    let dry = UpdateOpts {
+        dry_run: true,
+        ..Default::default()
+    };
 
     configure("hold = true");
     let report = e.check(None).await.unwrap().remove(0);
     assert_eq!(report.latest.as_deref(), Some("v2.1.0"));
     assert!(matches!(&report.status, Status::Policy(reason) if reason.contains("held")));
-    let held = e.update("demo", &UpdateOpts { force: true, ..dry.clone() }).await.unwrap();
-    assert!(held.actions.iter().any(|action| action.contains("held")), "{held:?}");
+    let held = e
+        .update(
+            "demo",
+            &UpdateOpts {
+                force: true,
+                ..dry.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        held.actions.iter().any(|action| action.contains("held")),
+        "{held:?}"
+    );
     assert!(!held.installed);
 
     configure("pin = 'v1.8.0'");
-    assert_eq!(e.update("demo", &dry).await.unwrap().to.as_deref(), Some("v1.8.0"));
+    assert_eq!(
+        e.update("demo", &dry).await.unwrap().to.as_deref(),
+        Some("v1.8.0")
+    );
     configure("range = '^1'");
-    assert_eq!(e.update("demo", &dry).await.unwrap().to.as_deref(), Some("v1.8.0"));
+    assert_eq!(
+        e.update("demo", &dry).await.unwrap().to.as_deref(),
+        Some("v1.8.0")
+    );
     configure("skip = ['v2.1.0']");
     let report = e.check(None).await.unwrap().remove(0);
     assert!(matches!(&report.status, Status::Policy(reason) if reason.contains("skipped")));
-    assert_eq!(e.update("demo", &dry).await.unwrap().to.as_deref(), Some("v1.8.0"));
+    assert_eq!(
+        e.update("demo", &dry).await.unwrap().to.as_deref(),
+        Some("v1.8.0")
+    );
     configure("skip = ['v1.8.0']");
-    assert_eq!(e.update("demo", &dry).await.unwrap().to.as_deref(), Some("v2.1.0"));
+    assert_eq!(
+        e.update("demo", &dry).await.unwrap().to.as_deref(),
+        Some("v2.1.0")
+    );
 
     configure("manual = true");
     let bulk = e.update_bulk("demo", &dry).await.unwrap();
-    assert!(bulk.actions.iter().any(|action| action.contains("manual")), "{bulk:?}");
-    assert_eq!(e.update("demo", &dry).await.unwrap().to.as_deref(), Some("v2.1.0"));
+    assert!(
+        bulk.actions.iter().any(|action| action.contains("manual")),
+        "{bulk:?}"
+    );
+    assert_eq!(
+        e.update("demo", &dry).await.unwrap().to.as_deref(),
+        Some("v2.1.0")
+    );
     assert!(!home.path().join("state/Applications").exists());
 }
 
@@ -260,7 +317,9 @@ async fn explicit_probe_reconciles_after_apply_without_rewriting_history() {
     let home = tempfile::tempdir().unwrap();
     let version = home.path().join("installed");
     std::fs::write(&version, "1.0.0\n").unwrap();
-    let config = |probe: &str| format!(r#"
+    let config = |probe: &str| {
+        format!(
+            r#"
 id = "demo"
 provider = "command"
 check_cmd = ["sh", "-c", "echo 2.0.0"]
@@ -268,7 +327,10 @@ apply_cmd = ["sh", "-c", "printf '%s\\n' \"$1\" > '{path}'", "--", "{{version}}"
 installed_version_cmd = ["sh", "-c", "{probe}"]
 [install]
 type = "none"
-"#, path = version.display());
+"#,
+            path = version.display()
+        )
+    };
     let probe = format!("cat '{}'", version.display());
     write_app(home.path(), "demo", &config(&probe));
     let e = engine(home.path());
@@ -276,21 +338,34 @@ type = "none"
     assert!(applied.failed.is_none(), "{applied:?}");
     assert_eq!(applied.to.as_deref(), Some("2.0.0"));
 
-    for (observed, status_update, target) in [
-        ("3.0.0\nignored\n", false, false),
-        ("1.5.0\n", true, true),
-    ] {
+    for (observed, status_update, target) in
+        [("3.0.0\nignored\n", false, false), ("1.5.0\n", true, true)]
+    {
         std::fs::write(&version, observed).unwrap();
         let reports = e.check(None).await.unwrap();
         assert_eq!(reports[0].installed.as_deref(), observed.lines().next());
         assert_eq!(reports[0].installed_source, InstalledSource::Observed);
-        assert_eq!(matches!(reports[0].status, Status::UpdateAvailable), status_update);
-        let dry = e.update("demo", &UpdateOpts { dry_run: true, ..Default::default() }).await.unwrap();
+        assert_eq!(
+            matches!(reports[0].status, Status::UpdateAvailable),
+            status_update
+        );
+        let dry = e
+            .update(
+                "demo",
+                &UpdateOpts {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(dry.to.as_deref() == Some("2.0.0"), target);
     }
 
     for bad_probe in ["exit 1", "printf ''", &probe] {
-        if bad_probe == probe { std::fs::remove_file(&version).unwrap(); }
+        if bad_probe == probe {
+            std::fs::remove_file(&version).unwrap();
+        }
         write_app(home.path(), "demo", &config(bad_probe));
         let reports = e.check(None).await.unwrap();
         assert_eq!(reports[0].installed, None);
@@ -299,7 +374,10 @@ type = "none"
         assert!(diagnostic.contains("probe"), "{diagnostic}");
         assert!(matches!(&reports[0].status, Status::Error(error) if error.contains(diagnostic)));
         let update = e.update("demo", &UpdateOpts::default()).await.unwrap();
-        assert!(update.failed.as_deref().unwrap().contains(diagnostic), "{update:?}");
+        assert!(
+            update.failed.as_deref().unwrap().contains(diagnostic),
+            "{update:?}"
+        );
     }
 
     std::fs::write(&version, "1.0.0\n").unwrap();
@@ -310,7 +388,15 @@ type = "none"
     assert!(matches!(reports[0].status, Status::UpdateAvailable));
 
     // Removing the probe exposes the original successful apply, not an observation.
-    write_app(home.path(), "demo", &config(&probe).lines().filter(|line| !line.starts_with("installed_version_cmd")).collect::<Vec<_>>().join("\n"));
+    write_app(
+        home.path(),
+        "demo",
+        &config(&probe)
+            .lines()
+            .filter(|line| !line.starts_with("installed_version_cmd"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     let reports = e.check(None).await.unwrap();
     assert_eq!(reports[0].installed.as_deref(), Some("2.0.0"));
     assert_eq!(reports[0].installed_source, InstalledSource::Recorded);
@@ -478,7 +564,12 @@ async fn external_source_cutover_failure_preserves_the_previous_installation() {
     let destination = home.path().join("external-install");
     std::fs::create_dir(&destination).unwrap();
     std::fs::write(destination.join("tool"), b"original").unwrap();
-    let configure = |install_steps: &str| write_app(home.path(), "srcdemo", &format!(r#"
+    let configure = |install_steps: &str| {
+        write_app(
+            home.path(),
+            "srcdemo",
+            &format!(
+                r#"
 id = "srcdemo"
 provider = "source-build"
 repo_url = "{repo}"
@@ -491,21 +582,44 @@ artifacts = []
 install_steps = {install_steps}
 [install]
 type = "dir"
-"#, repo = repo.path().display(), destination = destination.display()));
+"#,
+                repo = repo.path().display(),
+                destination = destination.display()
+            ),
+        )
+    };
     let e = engine(home.path());
     configure(r#"[["sh", "-c", "printf new > \"$1/tool\"", "--", "{install_dir}"]]"#);
     let first = e.update("srcdemo", &UpdateOpts::default()).await.unwrap();
     assert!(first.failed.is_none(), "{first:?}");
     assert_eq!(std::fs::read(destination.join("tool")).unwrap(), b"new");
-    assert_eq!(e.installed_version("srcdemo").await.unwrap().as_deref(), Some("b2000"));
+    assert_eq!(
+        e.installed_version("srcdemo").await.unwrap().as_deref(),
+        Some("b2000")
+    );
 
     // A successful install command that removes its staging directory forces
     // the subsequent atomic activation to fail, after the old install exists.
     configure(r#"[["sh", "-c", "rm -rf -- \"$1\"", "--", "{install_dir}"]]"#);
-    let failed = e.update("srcdemo", &UpdateOpts { force: true, ..Default::default() }).await.unwrap();
-    assert!(failed.failed.as_deref().unwrap().contains("activating"), "{failed:?}");
+    let failed = e
+        .update(
+            "srcdemo",
+            &UpdateOpts {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        failed.failed.as_deref().unwrap().contains("activating"),
+        "{failed:?}"
+    );
     assert_eq!(std::fs::read(destination.join("tool")).unwrap(), b"new");
-    assert_eq!(e.installed_version("srcdemo").await.unwrap().as_deref(), Some("b2000"));
+    assert_eq!(
+        e.installed_version("srcdemo").await.unwrap().as_deref(),
+        Some("b2000")
+    );
 
     std::fs::remove_dir_all(&destination).unwrap();
     let checked = e.check(None).await.unwrap();
@@ -531,14 +645,31 @@ async fn source_build_gate_blocks_changed_scripts_until_approved() {
 
     // First build passes the gate (hash recorded) and publishes out.txt.
     let progress = std::sync::Mutex::new(Vec::new());
-    let rep = e.update_with_progress("srcdemo", &UpdateOpts::default(), &|event| {
-        progress.lock().unwrap().push(event);
-    }).await.unwrap();
-    let stages: Vec<_> = progress.into_inner().unwrap().into_iter().filter_map(|event| match event {
-        UpdateProgress::Stage(stage) => Some(stage),
-        _ => None,
-    }).collect();
-    assert_eq!(stages, ["Checking for updates", "Fetching and checking out source", "Checking build scripts", "Building", "Installing"]);
+    let rep = e
+        .update_with_progress("srcdemo", &UpdateOpts::default(), &|event| {
+            progress.lock().unwrap().push(event);
+        })
+        .await
+        .unwrap();
+    let stages: Vec<_> = progress
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            UpdateProgress::Stage(stage) => Some(stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "Checking for updates",
+            "Fetching and checking out source",
+            "Checking build scripts",
+            "Building",
+            "Installing"
+        ]
+    );
     assert!(rep.failed.is_none(), "{rep:?}");
     let out = home.path().join("state/installs/srcdemo/current/out.txt");
     assert_eq!(std::fs::read(&out).unwrap(), b"build me v1\n");

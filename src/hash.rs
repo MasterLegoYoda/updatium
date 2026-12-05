@@ -21,7 +21,10 @@ pub fn bundle_hash(files: &[(String, Vec<u8>)]) -> String {
 }
 
 /// Walk matching regular files once, preserving their original filesystem paths.
-fn matching_files<'a>(root: &'a Path, patterns: &'a [String]) -> impl Iterator<Item = (String, walkdir::DirEntry)> + 'a {
+fn matching_files<'a>(
+    root: &'a Path,
+    patterns: &'a [String],
+) -> impl Iterator<Item = (String, walkdir::DirEntry)> + 'a {
     walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -29,10 +32,16 @@ fn matching_files<'a>(root: &'a Path, patterns: &'a [String]) -> impl Iterator<I
         .filter_map(|e| e.ok())
         .filter(|entry| entry.file_type().is_file())
         .filter_map(move |entry| {
-            let rel = entry.path().strip_prefix(root)
+            let rel = entry
+                .path()
+                .strip_prefix(root)
                 .expect("walkdir yields paths under root")
-                .to_string_lossy().into_owned();
-            patterns.iter().any(|p| glob_match(p, &rel)).then_some((rel, entry))
+                .to_string_lossy()
+                .into_owned();
+            patterns
+                .iter()
+                .any(|p| glob_match(p, &rel))
+                .then_some((rel, entry))
         })
 }
 

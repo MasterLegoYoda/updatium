@@ -143,10 +143,10 @@ echo '{"protocol":1,"id":"oldplug"}'
         Some(f) => f,
         None => panic!("must fail at handshake: {rep:?}"),
     };
+    assert!(failed.contains("unsupported protocol"), "{failed}");
     assert!(
-        failed.contains("unsupported protocol"),
-        "{failed}"
+        !dest.exists(),
+        "nothing may be installed on handshake failure"
     );
-    assert!(!dest.exists(), "nothing may be installed on handshake failure");
     assert!(e.installed_version("neg").await.unwrap().is_none());
 }

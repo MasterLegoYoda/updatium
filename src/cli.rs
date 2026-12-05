@@ -111,6 +111,27 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Build and replace this Updatium executable from a deliberate source revision
+    SelfUpdate {
+        /// Resolve and show the selected source/revision without building or replacing
+        #[arg(long, conflicts_with = "yes")]
+        check: bool,
+        /// Build the selected revision and atomically replace the executable
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Override the trusted upstream Git repository (deliberate custom build)
+        #[arg(long, value_name = "URL")]
+        repo_url: Option<String>,
+        /// Override the selected branch, tag, HEAD, or full commit
+        #[arg(long = "ref", value_name = "REF")]
+        git_ref: Option<String>,
+        /// Payload source: prefer verified release assets, build from Git, or require a release
+        #[arg(long, value_enum)]
+        source: Option<crate::config::SelfUpdateSource>,
+        /// Allow installing a release older than the running build
+        #[arg(long)]
+        allow_downgrade: bool,
+    },
     /// Release an app's version pin without changing its other policies
     Unpin {
         /// App identifier
@@ -177,6 +198,8 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show version and embedded Git provenance
+    BuildInfo,
     /// List provider and installer plugins (builtins + discovered externals)
     Plugins {
         /// JSON output
@@ -311,7 +334,11 @@ fn report_rows(reports: &[CheckReport]) -> Vec<TableRow> {
             (
                 r.app.clone(),
                 r.provider.clone(),
-                InstalledInfo { version: r.installed.clone(), source: r.installed_source, diagnostic: r.installed_diagnostic.clone() },
+                InstalledInfo {
+                    version: r.installed.clone(),
+                    source: r.installed_source,
+                    diagnostic: r.installed_diagnostic.clone(),
+                },
                 r.latest.clone(),
                 r.status.clone(),
             )
@@ -488,66 +515,115 @@ type = "none"
     Ok(path)
 }
 
-
 /// Remove only the policy pin from the format-independent configuration value.
 fn clear_pin(home: Option<&Path>, id: &str) -> Result<bool> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     anyhow::ensure!(
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "app id must be [a-zA-Z0-9_-]: {id:?}"
     );
     let engine = Engine::new(home)?;
     let dir = engine.home_paths().apps_d();
-    let dir_meta = std::fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
-    anyhow::ensure!(dir_meta.is_dir() && !dir_meta.file_type().is_symlink(), "refusing symlink or non-directory {}", dir.display());
+    let dir_meta =
+        std::fs::symlink_metadata(&dir).with_context(|| format!("reading {}", dir.display()))?;
+    anyhow::ensure!(
+        dir_meta.is_dir() && !dir_meta.file_type().is_symlink(),
+        "refusing symlink or non-directory {}",
+        dir.display()
+    );
     let mut matches = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let path = entry?.path();
         if path.file_stem().and_then(|s| s.to_str()) == Some(id)
-            && path.extension().and_then(|s| s.to_str()).and_then(crate::config::ConfigFormat::from_extension).is_some()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .and_then(crate::config::ConfigFormat::from_extension)
+                .is_some()
         {
             matches.push(path);
         }
     }
-    anyhow::ensure!(matches.len() == 1, "expected exactly one config for '{id}', found {}", matches.len());
+    anyhow::ensure!(
+        matches.len() == 1,
+        "expected exactly one config for '{id}', found {}",
+        matches.len()
+    );
     let path = &matches[0];
-    let mut file = std::fs::OpenOptions::new().read(true)
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path).with_context(|| format!("opening {} without following symlinks", path.display()))?;
+        .open(path)
+        .with_context(|| format!("opening {} without following symlinks", path.display()))?;
     let original_meta = file.metadata()?;
-    anyhow::ensure!(original_meta.is_file(), "not a regular file: {}", path.display());
+    anyhow::ensure!(
+        original_meta.is_file(),
+        "not a regular file: {}",
+        path.display()
+    );
     let mut original = String::new();
     file.read_to_string(&mut original)?;
     let format = crate::config::ConfigFormat::from_path(path)?;
-    let mut value = format.parse(&original).with_context(|| format!("parsing {}", path.display()))?;
-    anyhow::ensure!(value.get("id").and_then(|v| v.as_str()) == Some(id), "config id does not match filename: {}", path.display());
-    let Some(policy) = value.get_mut("policy") else { return Ok(false) };
+    let mut value = format
+        .parse(&original)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    anyhow::ensure!(
+        value.get("id").and_then(|v| v.as_str()) == Some(id),
+        "config id does not match filename: {}",
+        path.display()
+    );
+    let Some(policy) = value.get_mut("policy") else {
+        return Ok(false);
+    };
     let policy = policy.as_object_mut().context("policy must be a table")?;
-    if policy.remove("pin").is_none() { return Ok(false); }
+    if policy.remove("pin").is_none() {
+        return Ok(false);
+    }
     let updated = remove_pin_text(format, &original, &value).with_context(|| format!(
         "cannot safely remove pin while preserving comments and formatting; edit {} and remove policy.pin manually", path.display()
     ))?;
-    let mut tmp = tempfile::Builder::new().prefix(".updatium-unpin-").tempfile_in(&dir)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".updatium-unpin-")
+        .tempfile_in(&dir)?;
     tmp.as_file().set_permissions(original_meta.permissions())?;
     tmp.write_all(updated.as_bytes())?;
     tmp.as_file().sync_all()?;
     // Detect replacements and ordinary concurrent edits before the atomic rename.
     // A writer racing between this check and rename cannot be excluded here.
     let current = std::fs::symlink_metadata(path)?;
-    anyhow::ensure!(current.is_file() && current.dev() == original_meta.dev()
-        && current.ino() == original_meta.ino() && current.len() == original_meta.len()
-        && current.mtime() == original_meta.mtime() && current.mtime_nsec() == original_meta.mtime_nsec()
-        && current.ctime() == original_meta.ctime() && current.ctime_nsec() == original_meta.ctime_nsec(),
-        "config changed while releasing pin: {}", path.display());
-    tmp.persist(path).with_context(|| format!("replacing {}", path.display()))?;
+    anyhow::ensure!(
+        current.is_file()
+            && current.dev() == original_meta.dev()
+            && current.ino() == original_meta.ino()
+            && current.len() == original_meta.len()
+            && current.mtime() == original_meta.mtime()
+            && current.mtime_nsec() == original_meta.mtime_nsec()
+            && current.ctime() == original_meta.ctime()
+            && current.ctime_nsec() == original_meta.ctime_nsec(),
+        "config changed while releasing pin: {}",
+        path.display()
+    );
+    tmp.persist(path)
+        .with_context(|| format!("replacing {}", path.display()))?;
     Ok(true)
 }
 
 /// Make a narrowly scoped textual edit and verify its parsed meaning before writing.
-fn remove_pin_text(format: crate::config::ConfigFormat, original: &str, expected: &serde_json::Value) -> Result<String> {
-    let valid = |candidate: &str| format.parse(candidate).is_ok_and(|parsed| parsed == *expected);
+fn remove_pin_text(
+    format: crate::config::ConfigFormat,
+    original: &str,
+    expected: &serde_json::Value,
+) -> Result<String> {
+    let valid = |candidate: &str| {
+        format
+            .parse(candidate)
+            .is_ok_and(|parsed| parsed == *expected)
+    };
     match format {
         crate::config::ConfigFormat::Toml | crate::config::ConfigFormat::Yaml => {
             let pattern = match format {
@@ -561,7 +637,9 @@ fn remove_pin_text(format: crate::config::ConfigFormat, original: &str, expected
                 if !line.contains('#') && key.is_match(line) {
                     let mut candidate = original.to_owned();
                     candidate.replace_range(offset..offset + line.len(), "");
-                    if valid(&candidate) { return Ok(candidate); }
+                    if valid(&candidate) {
+                        return Ok(candidate);
+                    }
                 }
                 offset += line.len();
             }
@@ -584,7 +662,9 @@ fn remove_pin_text(format: crate::config::ConfigFormat, original: &str, expected
                 for (start, end) in ranges {
                     let mut candidate = original.to_owned();
                     candidate.replace_range(start..end, "");
-                    if valid(&candidate) { return Ok(candidate); }
+                    if valid(&candidate) {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
@@ -605,7 +685,10 @@ mod unpin_tests {
         let original = "# top\nid = 'example'\nprovider = 'github-releases'\n[policy]\n# keep\npin = '1.0'\nhold = true # keep too\n";
         std::fs::write(&path, original).unwrap();
         assert!(clear_pin(Some(home.path()), "example").unwrap());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original.replace("pin = '1.0'\n", ""));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace("pin = '1.0'\n", "")
+        );
         let inline = original.replace("pin = '1.0'", "pin = '1.0' # important");
         std::fs::write(&path, &inline).unwrap();
         assert!(clear_pin(Some(home.path()), "example").is_err());
@@ -615,9 +698,18 @@ mod unpin_tests {
     #[test]
     fn unpin_preserves_other_values_in_all_formats() {
         for (ext, text) in [
-            ("toml", "id = 'example'\nprovider = 'github-releases'\n[policy]\npin = '1.0'\nhold = true\n"),
-            ("yaml", "id: example\nprovider: github-releases\npolicy:\n  pin: '1.0'\n  hold: true\n"),
-            ("json", r#"{"id":"example","provider":"github-releases","policy":{"pin":"1.0","hold":true}}"#),
+            (
+                "toml",
+                "id = 'example'\nprovider = 'github-releases'\n[policy]\npin = '1.0'\nhold = true\n",
+            ),
+            (
+                "yaml",
+                "id: example\nprovider: github-releases\npolicy:\n  pin: '1.0'\n  hold: true\n",
+            ),
+            (
+                "json",
+                r#"{"id":"example","provider":"github-releases","policy":{"pin":"1.0","hold":true}}"#,
+            ),
         ] {
             let home = tempfile::tempdir().unwrap();
             let dir = home.path().join("config/apps.d");
@@ -628,7 +720,10 @@ mod unpin_tests {
             let mut expected = fmt.parse(text).unwrap();
             expected["policy"].as_object_mut().unwrap().remove("pin");
             assert!(clear_pin(Some(home.path()), "example").unwrap());
-            assert_eq!(fmt.parse(&std::fs::read_to_string(&path).unwrap()).unwrap(), expected);
+            assert_eq!(
+                fmt.parse(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+                expected
+            );
             assert!(!clear_pin(Some(home.path()), "example").unwrap());
         }
     }
@@ -659,10 +754,17 @@ pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
         .into_iter()
         .find(|a| a.id == id)
         .with_context(|| format!("unknown app '{id}'"))?;
-    let path = e.home_paths().desktop_dir.join(format!("updatium.{id}.desktop"));
+    let path = e
+        .home_paths()
+        .desktop_dir
+        .join(format!("updatium.{id}.desktop"));
     match std::fs::symlink_metadata(&path) {
-        Ok(_) => anyhow::ensure!(e.desktop_is_owned(id, &path)?, "desktop entry {} is foreign or modified; left untouched", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(_) => anyhow::ensure!(
+            e.desktop_is_owned(id, &path)?,
+            "desktop entry {} is foreign or modified; left untouched",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
     if remove {
@@ -675,8 +777,7 @@ pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
         .as_ref()
         .context("app has no [install.desktop]")?;
     let current = e.home_paths().install_current(id);
-    let exec_hint =
-        first_executable_under(&current, &app.install.link_bins).unwrap_or(current);
+    let exec_hint = first_executable_under(&current, &app.install.link_bins).unwrap_or(current);
     let written = crate::desktop::write_desktop(
         &e.home_paths().desktop_dir,
         id,
@@ -693,13 +794,68 @@ pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
     Ok(())
 }
 
-
 fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
     println!("{title}: {} ({})", preview.app_id, preview.operation);
-    if preview.removable.is_empty() { println!("  no removable items"); }
-    for item in &preview.removable { println!("  remove: {item}"); }
-    for item in &preview.preserved { println!("  preserve: {item}"); }
-    for item in &preview.limitations { println!("  note: {item}"); }
+    if preview.removable.is_empty() {
+        println!("  no removable items");
+    }
+    for item in &preview.removable {
+        println!("  remove: {item}");
+    }
+    for item in &preview.preserved {
+        println!("  preserve: {item}");
+    }
+    for item in &preview.limitations {
+        println!("  note: {item}");
+    }
+}
+
+fn print_self_update_report(report: &crate::self_update::Report) {
+    println!("mode:              {}", report.mode.label());
+    println!("source:            {}", report.source);
+    println!("requested ref:     {}", report.requested_ref);
+    println!("resolved revision: {}", report.resolved_revision);
+    if let Some(tag) = &report.release_tag {
+        println!("release:           {tag}");
+    }
+    if let Some(asset) = &report.asset_name {
+        println!("asset:             {asset}");
+    }
+    if let Some(relation) = report.revision_relation {
+        println!("revision relation: {}", relation.label());
+    }
+    let revision = report
+        .current_revision
+        .as_deref()
+        .map(crate::build_info::short_revision)
+        .unwrap_or("unknown");
+    println!(
+        "current build:     updatium {} (revision {}{})",
+        report.current_version,
+        revision,
+        if report.current_dirty {
+            ", dirty source"
+        } else {
+            ""
+        }
+    );
+    println!("destination:       {}", report.executable.target);
+    if report.executable.running != report.executable.target {
+        println!("running executable: {}", report.executable.running);
+    }
+    for note in &report.executable.notes {
+        println!("  note: {note}");
+    }
+    for warning in &report.warnings {
+        println!("  warning: {warning}");
+    }
+    for action in &report.actions {
+        println!("  {action}");
+    }
+    if let Some(failed) = &report.failed {
+        println!("FAILED: {failed}");
+    }
+    println!("status:            {}", report.status.label());
 }
 
 fn summarize_exit(failures: usize, pending: usize) -> Result<i32> {
@@ -724,11 +880,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Onboard { id, repository } => {
-            tokio::runtime::Runtime::new()?.block_on(crate::onboarding::github(cli.home.as_deref(), id, repository))?;
+            tokio::runtime::Runtime::new()?.block_on(crate::onboarding::github(
+                cli.home.as_deref(),
+                id,
+                repository,
+            ))?;
             Ok(0)
         }
         Cmd::Validate { id } => {
-            tokio::runtime::Runtime::new()?.block_on(crate::onboarding::validate_config(cli.home.as_deref(), id))?;
+            tokio::runtime::Runtime::new()?
+                .block_on(crate::onboarding::validate_config(cli.home.as_deref(), id))?;
             Ok(0)
         }
         Cmd::Unpin { id } => {
@@ -745,56 +906,132 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Cmd::Untrack { id, yes } | Cmd::Uninstall { id, yes } => {
             let engine = Engine::new(cli.home.as_deref())?;
             let untrack = matches!(&cli.command, Cmd::Untrack { .. });
-            let preview = if untrack { engine.preview_untrack(id)? } else { engine.preview_uninstall(id)? };
+            let preview = if untrack {
+                engine.preview_untrack(id)?
+            } else {
+                engine.preview_uninstall(id)?
+            };
             if !cli.json {
                 print_removal_preview(&preview, "Preview");
-                if !yes { println!("No changes made. Pass --yes to apply; the scope is rechecked."); }
+                if !yes {
+                    println!("No changes made. Pass --yes to apply; the scope is rechecked.");
+                }
             }
             let applied = if *yes {
-                Some(if untrack { engine.apply_untrack(id, &preview)? } else { engine.apply_uninstall(id, &preview)? })
-            } else { None };
+                Some(if untrack {
+                    engine.apply_untrack(id, &preview)?
+                } else {
+                    engine.apply_uninstall(id, &preview)?
+                })
+            } else {
+                None
+            };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"preview": preview, "applied": applied}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"preview": preview, "applied": applied})
+                    )?
+                );
             } else if let Some(result) = &applied {
                 print_removal_preview(result, "Applied");
             }
             Ok(0)
         }
-        Cmd::Cleanup { id, downloads, staging, retained, yes } => {
-            anyhow::ensure!(*downloads || *staging || *retained, "select at least one of --downloads, --staging, or --retained");
+        Cmd::Cleanup {
+            id,
+            downloads,
+            staging,
+            retained,
+            yes,
+        } => {
+            anyhow::ensure!(
+                *downloads || *staging || *retained,
+                "select at least one of --downloads, --staging, or --retained"
+            );
             let home = crate::config::HomePaths::resolve(cli.home.as_deref())?;
-            let options = crate::cleanup::CleanupOptions { downloads: *downloads, staging: *staging, snapshots: *retained };
+            let options = crate::cleanup::CleanupOptions {
+                downloads: *downloads,
+                staging: *staging,
+                snapshots: *retained,
+            };
             let preview = crate::cleanup::preview(&home, id, &options)?;
             if !cli.json {
-                println!("Cleanup preview for {id} (current installation, configuration, history, and application data are preserved):");
-                for item in &preview { println!("  {:?}: {}", item.category, item.path.display()); }
-                if preview.is_empty() { println!("  no eligible artifacts"); }
-                if *retained { println!("  retained snapshots selected for deletion will no longer be available for rollback"); }
-                if !yes { println!("No changes made. Pass --yes to apply; candidates are rechecked."); }
+                println!(
+                    "Cleanup preview for {id} (current installation, configuration, history, and application data are preserved):"
+                );
+                for item in &preview {
+                    println!("  {:?}: {}", item.category, item.path.display());
+                }
+                if preview.is_empty() {
+                    println!("  no eligible artifacts");
+                }
+                if *retained {
+                    println!(
+                        "  retained snapshots selected for deletion will no longer be available for rollback"
+                    );
+                }
+                if !yes {
+                    println!("No changes made. Pass --yes to apply; candidates are rechecked.");
+                }
             }
-            let applied = if *yes { Some(crate::cleanup::apply(&home, id, &options, &preview)?) } else { None };
+            let applied = if *yes {
+                Some(crate::cleanup::apply(&home, id, &options, &preview)?)
+            } else {
+                None
+            };
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"app": id, "preview": preview, "applied": applied, "retained_selected": retained}))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"app": id, "preview": preview, "applied": applied, "retained_selected": retained})
+                    )?
+                );
             } else if let Some(items) = &applied {
                 println!("Removed {} cleanup artifacts:", items.len());
-                for item in items { println!("  {:?}: {}", item.category, item.path.display()); }
+                for item in items {
+                    println!("  {:?}: {}", item.category, item.path.display());
+                }
             }
             Ok(0)
         }
-        Cmd::Rollback { id, version, list, yes } => {
+        Cmd::Rollback {
+            id,
+            version,
+            list,
+            yes,
+        } => {
             let engine = Engine::new(cli.home.as_deref())?;
             if *list {
                 let versions = engine.rollback_versions(id)?;
-                if cli.json { println!("{}", serde_json::json!({"app": id, "retained_versions": versions})); }
-                else if versions.is_empty() { println!("no retained versions for '{id}'"); }
-                else { for version in versions { println!("{version}"); } }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"app": id, "retained_versions": versions})
+                    );
+                } else if versions.is_empty() {
+                    println!("no retained versions for '{id}'");
+                } else {
+                    for version in versions {
+                        println!("{version}");
+                    }
+                }
             } else {
-                anyhow::ensure!(*yes, "rollback replaces the current managed tree; inspect retained versions with rollback {id} --list, then pass --yes. External effects and application data are not restored");
+                anyhow::ensure!(
+                    *yes,
+                    "rollback replaces the current managed tree; inspect retained versions with rollback {id} --list, then pass --yes. External effects and application data are not restored"
+                );
                 let restored = engine.rollback(id, version.as_deref())?;
-                if cli.json { println!("{}", serde_json::json!({"app": id, "restored_version": restored, "external_state_restored": false})); }
-                else {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"app": id, "restored_version": restored, "external_state_restored": false})
+                    );
+                } else {
                     println!("restored managed installation {id} to {restored}");
-                    println!("External commands, application data, binary links and desktop integration were not rolled back; inspect them before use.");
+                    println!(
+                        "External commands, application data, binary links and desktop integration were not rolled back; inspect them before use."
+                    );
                 }
             }
             Ok(0)
@@ -823,9 +1060,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     .into_iter()
                     .map(|(id, p, i)| {
                         let status = match e.pending_update(&id) {
-                            Ok(Some(version)) => Status::Error(format!("update to {version} incomplete or running")),
-                            Ok(None) if i.diagnostic.is_some() => Status::Error(i.diagnostic.clone().unwrap()),
-                            Ok(None) if i.source == InstalledSource::Unknown => Status::NeverChecked,
+                            Ok(Some(version)) => {
+                                Status::Error(format!("update to {version} incomplete or running"))
+                            }
+                            Ok(None) if i.diagnostic.is_some() => {
+                                Status::Error(i.diagnostic.clone().unwrap())
+                            }
+                            Ok(None) if i.source == InstalledSource::Unknown => {
+                                Status::NeverChecked
+                            }
                             Ok(None) => Status::Ok,
                             Err(error) => Status::Error(format!("{error:#}")),
                         };
@@ -916,12 +1159,20 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 let mut any_pending = false;
                 let mut update_reports = Vec::new();
                 for tid in &ids {
-                    let rep = if *all { e.update_bulk(tid, &opts).await? } else { e.update(tid, &opts).await? };
+                    let rep = if *all {
+                        e.update_bulk(tid, &opts).await?
+                    } else {
+                        e.update(tid, &opts).await?
+                    };
                     if let Some(f) = &rep.failed {
                         failures.push(format!("{}: {f}", rep.app));
                     }
                     if !rep.integration_failures.is_empty() {
-                        failures.push(format!("{}: installed, but post-install work failed: {}", rep.app, rep.integration_failures.join("; ")));
+                        failures.push(format!(
+                            "{}: installed, but post-install work failed: {}",
+                            rep.app,
+                            rep.integration_failures.join("; ")
+                        ));
                     }
                     if e.pending_approvals()?.contains(tid) {
                         any_pending = true;
@@ -931,9 +1182,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     } else {
                         println!("== {}", rep.app);
                         if rep.from.is_some() || rep.to.is_some() {
-                            println!("   version: {} -> {}", rep.from.as_deref().unwrap_or("unknown"), rep.to.as_deref().unwrap_or("unknown"));
+                            println!(
+                                "   version: {} -> {}",
+                                rep.from.as_deref().unwrap_or("unknown"),
+                                rep.to.as_deref().unwrap_or("unknown")
+                            );
                         }
-                        if let Some(url) = &rep.release_url { println!("   release notes: {url}"); }
+                        if let Some(url) = &rep.release_url {
+                            println!("   release notes: {url}");
+                        }
                         for a in &rep.actions {
                             println!("   {a}");
                         }
@@ -972,6 +1229,37 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 }
                 summarize_exit(failures.len(), if any_pending { 1 } else { 0 })
             })
+        }
+        Cmd::SelfUpdate {
+            check,
+            yes,
+            repo_url,
+            git_ref,
+            source,
+            allow_downgrade,
+        } => {
+            anyhow::ensure!(
+                !(*check && *yes),
+                "--check previews without building; omit --yes when checking"
+            );
+            let runtime = tokio::runtime::Runtime::new()?;
+            let options = crate::self_update::Options {
+                apply: *yes,
+                repo_url: repo_url.clone(),
+                git_ref: git_ref.clone(),
+                source: *source,
+                allow_downgrade: *allow_downgrade,
+                announce: true,
+                ..Default::default()
+            };
+            let report =
+                runtime.block_on(crate::self_update::run(cli.home.as_deref(), &options))?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_self_update_report(&report);
+            }
+            Ok(if report.failed.is_some() { 1 } else { 0 })
         }
         Cmd::Approve { id, show_diff, yes } => {
             let e = Engine::new(cli.home.as_deref())?;
@@ -1055,6 +1343,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::BuildInfo => {
+            let info = crate::build_info::info();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "updatium {} (revision {}, {})",
+                    info.version,
+                    info.revision
+                        .map(crate::build_info::short_revision)
+                        .unwrap_or("unknown"),
+                    if info.dirty { "dirty source" } else { "clean" }
+                );
+            }
+            Ok(0)
+        }
         Cmd::Plugins { json } => {
             cmd_plugins(cli, *json)?;
             Ok(0)
@@ -1130,10 +1434,8 @@ fn first_executable_under(dir: &Path, preferred: &[String]) -> Option<PathBuf> {
 /// discovered external executables).
 fn cmd_plugins(cli: &Cli, json: bool) -> Result<()> {
     let home = crate::config::HomePaths::resolve(cli.home.as_deref())?;
-    let mut global =
-        crate::config::GlobalConfig::load(&home.config_file()).with_context(|| {
-            format!("loading {}", home.config_file().display())
-        })?;
+    let mut global = crate::config::GlobalConfig::load(&home.config_file())
+        .with_context(|| format!("loading {}", home.config_file().display()))?;
     global.home = home;
 
     let providers = crate::provider::describe_registry(&global);

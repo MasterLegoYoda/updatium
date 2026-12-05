@@ -17,7 +17,11 @@ fn app(home: &Path, id: &str, probe: &str) {
 async fn failed_probes_are_bounded_and_do_not_hide_other_apps() {
     let home = tempfile::tempdir().unwrap();
     let pid_file = home.path().join("probe.pid");
-    app(home.path(), "hang", &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()));
+    app(
+        home.path(),
+        "hang",
+        &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+    );
     app(home.path(), "stdout", "exec yes x");
     app(home.path(), "stderr", "exec sh -c 'yes x >&2'");
     app(home.path(), "failed", "echo broken >&2; exit 7");
@@ -32,13 +36,21 @@ async fn failed_probes_are_bounded_and_do_not_hide_other_apps() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         start.elapsed()
     });
-    assert!(heartbeat < Duration::from_secs(2), "runtime stalled for {heartbeat:?}");
+    assert!(
+        heartbeat < Duration::from_secs(2),
+        "runtime stalled for {heartbeat:?}"
+    );
     let reports = reports.unwrap();
     let get = |id: &str| reports.iter().find(|r| r.app == id).unwrap();
     let good = get("good");
     assert_eq!(good.installed.as_deref(), Some("1.0.0"));
     assert!(matches!(good.status, Status::UpdateAvailable));
-    for (id, expected) in [("hang", "timed out"), ("stdout", "stdout"), ("stderr", "stderr"), ("failed", "broken")] {
+    for (id, expected) in [
+        ("hang", "timed out"),
+        ("stdout", "stdout"),
+        ("stderr", "stderr"),
+        ("failed", "broken"),
+    ] {
         let report = get(id);
         assert_eq!(report.installed, None, "{id}");
         assert_eq!(report.installed_source, InstalledSource::Unknown, "{id}");
@@ -48,7 +60,10 @@ async fn failed_probes_are_bounded_and_do_not_hide_other_apps() {
         }
     }
     let pid = std::fs::read_to_string(pid_file).unwrap();
-    assert!(!Path::new("/proc").join(pid.trim()).exists(), "timed-out direct child was not reaped");
+    assert!(
+        !Path::new("/proc").join(pid.trim()).exists(),
+        "timed-out direct child was not reaped"
+    );
 }
 
 #[test]
@@ -57,15 +72,33 @@ fn cli_reports_probe_failure_alongside_other_apps() {
     app(home.path(), "bad", "exec yes x");
     app(home.path(), "good", "echo 1.0.0");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_updatium"))
-        .arg("--home").arg(home.path()).args(["--json", "check", "--all"])
-        .output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+        .arg("--home")
+        .arg(home.path())
+        .args(["--json", "check", "--all"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let reports: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let bad = reports.as_array().unwrap().iter().find(|r| r["app"] == "bad").unwrap();
+    let bad = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["app"] == "bad")
+        .unwrap();
     assert!(bad["installed"].is_null());
     assert_eq!(bad["installed_source"], "unknown");
     assert!(bad["error"].as_str().unwrap().contains("stdout"));
-    let good = reports.as_array().unwrap().iter().find(|r| r["app"] == "good").unwrap();
+    let good = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["app"] == "good")
+        .unwrap();
     assert_eq!(good["installed"], "1.0.0");
     assert_eq!(good["status"], "update_available");
 }

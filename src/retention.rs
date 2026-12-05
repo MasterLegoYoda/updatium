@@ -36,14 +36,21 @@ fn checked_directory(path: &Path) -> Result<()> {
         }
         let metadata = std::fs::symlink_metadata(&prefix)
             .with_context(|| format!("inspecting {}", prefix.display()))?;
-        ensure!(metadata.file_type().is_dir(), "{} is not a real directory", prefix.display());
+        ensure!(
+            metadata.file_type().is_dir(),
+            "{} is not a real directory",
+            prefix.display()
+        );
     }
     Ok(())
 }
 
 fn paths(home: &HomePaths, id: &str) -> Result<(PathBuf, PathBuf)> {
     let mut components = Path::new(id).components();
-    ensure!(matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(), "invalid application id {id:?}");
+    ensure!(
+        matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
+        "invalid application id {id:?}"
+    );
     let app = home.installs().join(id);
     checked_directory(&app)?;
     Ok((app.join("current"), app.join("retained")))
@@ -63,22 +70,43 @@ fn snapshots(root: &Path) -> Result<Vec<Snapshot>> {
             continue;
         }
         let path = entry.path();
-        ensure!(entry.file_type()?.is_dir(), "invalid retained snapshot {}", path.display());
+        ensure!(
+            entry.file_type()?.is_dir(),
+            "invalid retained snapshot {}",
+            path.display()
+        );
         let manifest_path = path.join("manifest.json");
         let meta = std::fs::symlink_metadata(&manifest_path)?;
-        ensure!(meta.file_type().is_file(), "invalid snapshot manifest {}", manifest_path.display());
+        ensure!(
+            meta.file_type().is_file(),
+            "invalid snapshot manifest {}",
+            manifest_path.display()
+        );
         let manifest: Manifest = serde_json::from_slice(&std::fs::read(&manifest_path)?)
             .with_context(|| format!("reading snapshot manifest {}", manifest_path.display()))?;
-        ensure!(manifest.format == 1 && !manifest.version.is_empty(), "invalid snapshot manifest {}", manifest_path.display());
+        ensure!(
+            manifest.format == 1 && !manifest.version.is_empty(),
+            "invalid snapshot manifest {}",
+            manifest_path.display()
+        );
         checked_directory(&path.join("tree"))?;
         // Never remove a snapshot directory containing unexpected entries.
         for child in std::fs::read_dir(&path)? {
             let name = child?.file_name();
-            ensure!(name == "tree" || name == "manifest.json", "unexpected entry in retained snapshot {}", path.display());
+            ensure!(
+                name == "tree" || name == "manifest.json",
+                "unexpected entry in retained snapshot {}",
+                path.display()
+            );
         }
         found.push(Snapshot { path, manifest });
     }
-    found.sort_by(|a, b| b.manifest.created_nanos.cmp(&a.manifest.created_nanos).then_with(|| b.path.cmp(&a.path)));
+    found.sort_by(|a, b| {
+        b.manifest
+            .created_nanos
+            .cmp(&a.manifest.created_nanos)
+            .then_with(|| b.path.cmp(&a.path))
+    });
     Ok(found)
 }
 
@@ -94,10 +122,14 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
             copy_tree(&source, &dest)?;
             std::fs::set_permissions(&dest, metadata.permissions())?;
         } else if metadata.file_type().is_file() {
-            std::fs::copy(&source, &dest).with_context(|| format!("copying {}", source.display()))?;
+            std::fs::copy(&source, &dest)
+                .with_context(|| format!("copying {}", source.display()))?;
             std::fs::set_permissions(&dest, metadata.permissions())?;
         } else {
-            bail!("refusing to retain symlink or special file {}", source.display());
+            bail!(
+                "refusing to retain symlink or special file {}",
+                source.display()
+            );
         }
     }
     Ok(())
@@ -110,7 +142,7 @@ pub fn record(home: &HomePaths, id: &str, version: &str) -> Result<()> {
     let (current, root) = paths(home, id)?;
     checked_directory(&current)?;
     match std::fs::create_dir(&root) {
-        Ok(()) => {},
+        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => checked_directory(&root)?,
         Err(e) => return Err(e).with_context(|| format!("creating {}", root.display())),
     }
@@ -121,14 +153,35 @@ pub fn record(home: &HomePaths, id: &str, version: &str) -> Result<()> {
     std::fs::create_dir(&tree)?;
     copy_tree(&current, &tree)?;
     std::fs::set_permissions(&tree, std::fs::metadata(&current)?.permissions())?;
-    let manifest = Manifest { format: 1, version: version.to_owned(), created_nanos: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() };
-    std::fs::write(staged.path().join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-    let name = staged.path().file_name().expect("temporary directory has a name").to_string_lossy();
-    let destination = root.join(format!("{PREFIX}{}", name.trim_start_matches(".updatium-staging-")));
-    rustix::fs::renameat_with(rustix::fs::CWD, staged.path(), rustix::fs::CWD, &destination, rustix::fs::RenameFlags::NOREPLACE)
-        .context("publishing retained snapshot")?;
+    let manifest = Manifest {
+        format: 1,
+        version: version.to_owned(),
+        created_nanos: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
+    };
+    std::fs::write(
+        staged.path().join("manifest.json"),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    let name = staged
+        .path()
+        .file_name()
+        .expect("temporary directory has a name")
+        .to_string_lossy();
+    let destination = root.join(format!(
+        "{PREFIX}{}",
+        name.trim_start_matches(".updatium-staging-")
+    ));
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        staged.path(),
+        rustix::fs::CWD,
+        &destination,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .context("publishing retained snapshot")?;
     for snapshot in snapshots(&root)?.into_iter().skip(KEEP) {
-        std::fs::remove_dir_all(&snapshot.path).with_context(|| format!("removing old snapshot {}", snapshot.path.display()))?;
+        std::fs::remove_dir_all(&snapshot.path)
+            .with_context(|| format!("removing old snapshot {}", snapshot.path.display()))?;
     }
     Ok(())
 }
@@ -136,7 +189,10 @@ pub fn record(home: &HomePaths, id: &str, version: &str) -> Result<()> {
 /// List retained versions, newest first. Duplicate version strings are possible.
 pub fn list(home: &HomePaths, id: &str) -> Result<Vec<String>> {
     let (_, root) = paths(home, id)?;
-    Ok(snapshots(&root)?.into_iter().map(|s| s.manifest.version).collect())
+    Ok(snapshots(&root)?
+        .into_iter()
+        .map(|s| s.manifest.version)
+        .collect())
 }
 
 /// Restore the newest retained snapshot with this exact version. The current
@@ -144,11 +200,16 @@ pub fn list(home: &HomePaths, id: &str) -> Result<Vec<String>> {
 pub fn rollback(home: &HomePaths, id: &str, version: &str) -> Result<()> {
     let (current, root) = paths(home, id)?;
     checked_directory(&current)?;
-    let snapshot = snapshots(&root)?.into_iter().find(|s| s.manifest.version == version)
+    let snapshot = snapshots(&root)?
+        .into_iter()
+        .find(|s| s.manifest.version == version)
         .with_context(|| format!("no retained snapshot for version {version:?}"))?;
     let staged = crate::installer::stage_directory(&current)?;
     copy_tree(&snapshot.path.join("tree"), staged.path())?;
-    std::fs::set_permissions(staged.path(), std::fs::metadata(snapshot.path.join("tree"))?.permissions())?;
+    std::fs::set_permissions(
+        staged.path(),
+        std::fs::metadata(snapshot.path.join("tree"))?.permissions(),
+    )?;
     // Recheck immediately before exchange; activate_directory also checks both.
     checked_directory(&current)?;
     crate::installer::activate_directory(staged.path(), &current)
@@ -178,7 +239,10 @@ mod tests {
         assert_eq!(list(&home, "app").unwrap(), ["three", "two"]);
         std::fs::write(current.join("binary"), "new").unwrap();
         rollback(&home, "app", "two").unwrap();
-        assert_eq!(std::fs::read_to_string(current.join("binary")).unwrap(), "two");
+        assert_eq!(
+            std::fs::read_to_string(current.join("binary")).unwrap(),
+            "two"
+        );
         assert!(rollback(&home, "app", "one").is_err());
         assert_eq!(list(&home, "app").unwrap(), ["three", "two"]);
     }

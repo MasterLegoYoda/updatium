@@ -12,7 +12,7 @@ pub mod format;
 
 pub use self::format::ConfigFormat;
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -183,6 +183,158 @@ impl Default for GithubGlobalCfg {
     }
 }
 
+/// Trusted upstream for `updatium self-update`; CLI flags override it for
+/// deliberate custom builds. The default tracks the repository's default branch.
+pub const DEFAULT_SELF_UPDATE_REPO: &str = "https://github.com/MasterLegoYoda/updatium.git";
+pub const DEFAULT_SELF_UPDATE_REF: &str = "HEAD";
+pub const DEFAULT_SELF_UPDATE_API: &str = "https://api.github.com";
+pub const DEFAULT_SELF_UPDATE_ASSET: &str = "updatium-linux-{arch}.tar.gz";
+
+/// How `self-update` obtains the replacement binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum SelfUpdateSource {
+    /// Prefer a verified GitHub release asset; fall back to source only when no
+    /// release exists. Never silently install an older release.
+    Auto,
+    /// Build the selected Git revision.
+    Git,
+    /// Require a verified GitHub release asset.
+    Binary,
+}
+
+impl Default for SelfUpdateSource {
+    fn default() -> Self {
+        SelfUpdateSource::Auto
+    }
+}
+
+impl SelfUpdateSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            SelfUpdateSource::Auto => "auto",
+            SelfUpdateSource::Git => "git",
+            SelfUpdateSource::Binary => "binary",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfUpdateCfg {
+    #[serde(default)]
+    pub source: SelfUpdateSource,
+    #[serde(default = "d_self_update_repo")]
+    pub repo_url: String,
+    /// Branch, tag, `HEAD`, or full commit used to select the build revision.
+    #[serde(rename = "ref", default = "d_self_update_ref")]
+    pub git_ref: String,
+    /// GitHub API base for release-asset mode (GitHub.com or GHES).
+    #[serde(default = "d_self_update_api")]
+    pub api_base: String,
+    /// `owner/name`; derived from a GitHub `repo_url` when omitted.
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    /// Release asset name template. Supports `{arch}` and `{os}`.
+    #[serde(default = "d_self_update_asset")]
+    pub asset: String,
+    #[serde(default)]
+    pub include_prereleases: bool,
+    /// Permit plain HTTP for a local GHES/test endpoint. Never enabled by default.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    /// Deadline for the isolated `cargo build --release --locked` step.
+    #[serde(default = "d_self_update_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn d_self_update_repo() -> String {
+    DEFAULT_SELF_UPDATE_REPO.into()
+}
+
+fn d_self_update_ref() -> String {
+    DEFAULT_SELF_UPDATE_REF.into()
+}
+
+fn d_self_update_api() -> String {
+    DEFAULT_SELF_UPDATE_API.into()
+}
+
+fn d_self_update_asset() -> String {
+    DEFAULT_SELF_UPDATE_ASSET.into()
+}
+
+fn d_self_update_timeout() -> u64 {
+    3600
+}
+
+impl Default for SelfUpdateCfg {
+    fn default() -> Self {
+        SelfUpdateCfg {
+            source: SelfUpdateSource::default(),
+            repo_url: d_self_update_repo(),
+            git_ref: d_self_update_ref(),
+            api_base: d_self_update_api(),
+            github_repo: None,
+            asset: d_self_update_asset(),
+            include_prereleases: false,
+            allow_insecure_http: false,
+            timeout_secs: d_self_update_timeout(),
+        }
+    }
+}
+
+impl SelfUpdateCfg {
+    fn validate(&self) -> Result<()> {
+        if self.repo_url.trim().is_empty() {
+            bail!("self_update.repo_url must not be empty");
+        }
+        if self.git_ref.trim().is_empty() {
+            bail!("self_update.ref must not be empty");
+        }
+        let api = url::Url::parse(self.api_base.trim())
+            .with_context(|| format!("self_update.api_base {:?} is not a URL", self.api_base))?;
+        if !matches!(api.scheme(), "http" | "https") {
+            bail!("self_update.api_base must use http or https");
+        }
+        if api.scheme() == "http" && !self.allow_insecure_http {
+            bail!(
+                "self_update.api_base uses plain http; set allow_insecure_http = true only for a trusted local endpoint"
+            );
+        }
+        if self.asset.trim().is_empty()
+            || self.asset.contains('/')
+            || self.asset.contains('\\')
+            || self.asset.bytes().any(|byte| byte.is_ascii_control())
+        {
+            bail!(
+                "self_update.asset must be a non-empty release asset name without path separators"
+            );
+        }
+        if let Some(repo) = &self.github_repo {
+            let mut parts = repo.split('/');
+            let owner = parts.next().unwrap_or("");
+            let name = parts.next().unwrap_or("");
+            if owner.is_empty()
+                || name.is_empty()
+                || parts.next().is_some()
+                || !owner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                bail!("self_update.github_repo must be 'owner/name' with safe characters");
+            }
+        }
+        if self.timeout_secs == 0 || self.timeout_secs > 86_400 {
+            bail!("self_update.timeout_secs must be between 1 and 86400");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GlobalConfig {
@@ -201,6 +353,8 @@ pub struct GlobalConfig {
     pub proxy: Option<String>,
     #[serde(default)]
     pub github: GithubGlobalCfg,
+    #[serde(default)]
+    pub self_update: SelfUpdateCfg,
     /// Resolved runtime paths, injected by the engine after HomePaths::resolve.
     /// Not serialized; defaults to XDG locations.
     #[serde(skip, default = "default_home_paths")]
@@ -240,7 +394,13 @@ impl GlobalConfig {
         let ir = ConfigFormat::from_path(path)?
             .parse(&text)
             .with_context(|| format!("parsing {}", path.display()))?;
-        serde_json::from_value(ir).with_context(|| format!("parsing {}", path.display()))
+        let config: GlobalConfig =
+            serde_json::from_value(ir).with_context(|| format!("parsing {}", path.display()))?;
+        config
+            .self_update
+            .validate()
+            .with_context(|| format!("validating {}", path.display()))?;
+        Ok(config)
     }
 }
 
@@ -357,7 +517,10 @@ impl InstallCfg {
     /// builtins); handed to external installer plugins verbatim.
     pub fn extra_table(&self) -> serde_json::Value {
         serde_json::Value::Object(
-            self.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         )
     }
 }
@@ -734,15 +897,18 @@ impl AppFile {
         let post_install_check_cmd =
             opt_field::<Vec<String>>(&mut table, "post_install_check_cmd", path_for_errors)?;
         if post_install_check_cmd.as_ref().is_some_and(|cmd| {
-            cmd.first().is_none_or(|executable| executable.trim().is_empty())
+            cmd.first()
+                .is_none_or(|executable| executable.trim().is_empty())
         }) {
             bail!("{path_for_errors}: post_install_check_cmd must contain a nonempty executable");
         }
         let install =
             opt_field::<InstallCfg>(&mut table, "install", path_for_errors)?.unwrap_or_default();
-        let policy = opt_field::<UpdatePolicy>(&mut table, "policy", path_for_errors)?
-            .unwrap_or_default();
-        policy.validate(&provider).map_err(|e| anyhow::anyhow!("{path_for_errors}: invalid policy: {e}"))?;
+        let policy =
+            opt_field::<UpdatePolicy>(&mut table, "policy", path_for_errors)?.unwrap_or_default();
+        policy
+            .validate(&provider)
+            .map_err(|e| anyhow::anyhow!("{path_for_errors}: invalid policy: {e}"))?;
 
         // Pass 2: everything left belongs to the provider-specific struct
         // (or the external plugin), which enforces its own unknown-field denial.
@@ -769,7 +935,9 @@ impl AppFile {
                 "docker-registry",
             )?),
             "apt" => SourceKind::Apt(deserialize_strict(&rest, path_for_errors, "apt")?),
-            "flatpak" => SourceKind::Flatpak(deserialize_strict(&rest, path_for_errors, "flatpak")?),
+            "flatpak" => {
+                SourceKind::Flatpak(deserialize_strict(&rest, path_for_errors, "flatpak")?)
+            }
             other if other.starts_with("external:") => SourceKind::External {
                 id: other["external:".len()..].to_string(),
                 raw: rest,
@@ -996,10 +1164,16 @@ mod tests {
         } else {
             panic!("expected external provider");
         }
-        for cmd in [serde_json::json!([]), serde_json::json!([""]), serde_json::json!(["  "])] {
+        for cmd in [
+            serde_json::json!([]),
+            serde_json::json!([""]),
+            serde_json::json!(["  "]),
+        ] {
             let mut value = base.clone();
             value["post_install_check_cmd"] = cmd;
-            let err = AppFile::parse_value(value, "x.json").unwrap_err().to_string();
+            let err = AppFile::parse_value(value, "x.json")
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("post_install_check_cmd") && err.contains("x.json"));
         }
     }
@@ -1054,12 +1228,52 @@ mod tests {
         assert_eq!(g.max_parallel_checks, 4);
         assert_eq!(g.download_timeout_secs, 600);
         assert_eq!(g.max_download_mb, 2048);
+        assert_eq!(g.self_update.repo_url, DEFAULT_SELF_UPDATE_REPO);
+        assert_eq!(g.self_update.git_ref, "HEAD");
+        assert_eq!(g.self_update.source, SelfUpdateSource::Auto);
+        assert_eq!(g.self_update.api_base, DEFAULT_SELF_UPDATE_API);
+        assert_eq!(g.self_update.asset, DEFAULT_SELF_UPDATE_ASSET);
+        assert_eq!(g.self_update.timeout_secs, 3600);
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[self_update]\nsource = 'binary'\nrepo_url = 'https://example.com/fork.git'\nref = 'v1.2.3'\napi_base = 'https://ghe.example.com/api/v3'\ngithub_repo = 'owner/fork'\nasset = 'updatium-{os}-{arch}.tar.gz'\ninclude_prereleases = true\nallow_insecure_http = true\ntimeout_secs = 120\n",
+        )
+        .unwrap();
+        let g = GlobalConfig::load(&p).unwrap();
+        assert_eq!(g.self_update.source, SelfUpdateSource::Binary);
+        assert_eq!(g.self_update.repo_url, "https://example.com/fork.git");
+        assert_eq!(g.self_update.git_ref, "v1.2.3");
+        assert_eq!(g.self_update.api_base, "https://ghe.example.com/api/v3");
+        assert_eq!(g.self_update.github_repo.as_deref(), Some("owner/fork"));
+        assert_eq!(g.self_update.asset, "updatium-{os}-{arch}.tar.gz");
+        assert!(g.self_update.include_prereleases);
+        assert!(g.self_update.allow_insecure_http);
+        assert_eq!(g.self_update.timeout_secs, 120);
+
         std::fs::write(&p, "max_paralel_checks = 4\n").unwrap();
         let err = GlobalConfig::load(&p).unwrap_err();
         assert!(format!("{err:#}").contains("max_paralel_checks"), "{err:#}");
+
+        std::fs::write(&p, "[self_update]\ntimeout_secs = 0\n").unwrap();
+        let err = GlobalConfig::load(&p).unwrap_err();
+        assert!(format!("{err:#}").contains("timeout_secs"), "{err:#}");
+
+        for (setting, needle) in [
+            ("api_base = 'http://127.0.0.1:9'", "plain http"),
+            ("api_base = 'ftp://example.com'", "http or https"),
+            ("asset = 'nested/updatium.tar.gz'", "asset"),
+            ("github_repo = 'owner/repo/extra'", "github_repo"),
+        ] {
+            std::fs::write(&p, format!("[self_update]\n{setting}\n")).unwrap();
+            let err = GlobalConfig::load(&p).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(needle),
+                "setting {setting:?} produced {err:#}"
+            );
+        }
     }
 
     #[test]
@@ -1120,7 +1334,13 @@ mod tests {
         let app = AppFile::parse(&t, "apps.d/tool.toml").unwrap();
         assert_eq!(
             app.install.install_cmd.as_deref(),
-            Some(&["dpkg".to_string(), "-i".to_string(), "{download}".to_string()][..])
+            Some(
+                &[
+                    "dpkg".to_string(),
+                    "-i".to_string(),
+                    "{download}".to_string()
+                ][..]
+            )
         );
         assert_eq!(app.install.timeout_secs, Some(120));
     }
@@ -1153,7 +1373,9 @@ mod tests {
             type = "appimage"
             install_cmd = ["true"]
         "#;
-        let err = AppFile::parse(t, "apps.d/tool.toml").unwrap_err().to_string();
+        let err = AppFile::parse(t, "apps.d/tool.toml")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("install_cmd"), "{err}");
         assert!(err.contains("type = \"deb\""), "{err}");
     }
@@ -1168,7 +1390,9 @@ mod tests {
             type = "appimage"
             dest = "/opt/tool"
         "#;
-        let err = AppFile::parse(t, "apps.d/tool.toml").unwrap_err().to_string();
+        let err = AppFile::parse(t, "apps.d/tool.toml")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("dest"), "{err}");
         assert!(err.contains("only allowed"), "{err}");
     }
@@ -1189,10 +1413,7 @@ mod tests {
         let app = AppFile::parse(t, "apps.d/tool.toml").unwrap();
         assert_eq!(app.install.kind.key(), "external:copytool");
         assert_eq!(app.install.extra.len(), 2);
-        assert_eq!(
-            app.install.extra["dest"].as_str(),
-            Some("/opt/tool")
-        );
+        assert_eq!(app.install.extra["dest"].as_str(), Some("/opt/tool"));
         assert_eq!(app.install.extra["mode"].as_i64(), Some(493));
         // extra_table round-trips the same content.
         match app.install.extra_table() {
@@ -1243,10 +1464,7 @@ install:
         assert_eq!(app_yaml.provider, "github-releases");
         assert_eq!(app_yaml.enabled, true);
         assert_eq!(app_yaml.digest_policy, DigestPolicy::Prefer);
-        assert_eq!(
-            app_yaml.install.kind,
-            InstallType::Appimage
-        );
+        assert_eq!(app_yaml.install.kind, InstallType::Appimage);
 
         let json = r#"{
             "id": "freecad",
@@ -1260,10 +1478,7 @@ install:
         assert_eq!(app_json.id, "freecad");
         assert_eq!(app_json.provider, "github-releases");
         match (&app_json.source_kind, &app_yaml.source_kind) {
-            (
-                SourceKind::GithubReleases(a),
-                SourceKind::GithubReleases(b),
-            ) => {
+            (SourceKind::GithubReleases(a), SourceKind::GithubReleases(b)) => {
                 assert_eq!(a.repo, b.repo);
                 assert_eq!(a.tag_regex, b.tag_regex);
                 assert_eq!(a.asset_regex, b.asset_regex);
@@ -1274,8 +1489,7 @@ install:
 
     #[test]
     fn unknown_app_extension_rejected() {
-        let err = AppFile::parse(GH_OK, "apps.d/freecad.ini")
-            .unwrap_err();
+        let err = AppFile::parse(GH_OK, "apps.d/freecad.ini").unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("unsupported config extension"), "{msg}");
         assert!(msg.contains(".toml"), "{msg}");

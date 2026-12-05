@@ -35,24 +35,35 @@ diagnostic rather than installing a guessed artifact.
 
 ### P2 — Updatium self-update
 
-Add an explicit self-update workflow. The current distribution is source-based
-and prebuilt binaries are deferred, so the initial workflow must work with the
-existing source-build model rather than depend on unpublished release assets.
-This is a planned capability, not an implemented command.
+Implemented as `updatium self-update` with a verified GitHub release path and
+an isolated source-build fallback. Auto mode selects the newest eligible
+release, verifies its SHA-256 digest and archive member, compares embedded
+revisions, and refuses an unprovable downgrade. Source mode resolves a trusted
+ref to an exact commit and builds with `cargo build --release --locked` in an
+isolated checkout. Both paths validate the candidate and atomically replace the
+running executable.
 
-- [ ] Define a trusted upstream source and version/revision-selection policy, with an explicit override for deliberate custom builds. Resolve the selected source to a specific revision and show it before executing build code.
-- [ ] Offer a non-mutating preview/check and explicit confirmation for applying an update; distinguish an already-current build from an unknown build identity rather than relying only on an unchanged package version string.
-- [ ] Fetch and build in an isolated checkout with the lockfile honored. Do not modify the user's working checkout, discard local changes, or accidentally select unrelated build artifacts from an inherited target directory.
-- [ ] Check required tools and destination permissions, report build/download failures clearly, and never invoke privilege escalation implicitly. Explain when an externally managed installation must be upgraded through its owner instead.
-- [ ] Identify and display the actual executable being replaced, accounting for PATH copies and symlinks. Validate the candidate executable before activation, then atomically replace the intended binary on the same filesystem while preserving the previous working binary until activation succeeds.
-- [ ] Serialize concurrent self-updates and define interaction with running updates, TUI sessions, and scheduled jobs. Preserve application configuration, state, and managed installations; do not assume new and old processes can safely share arbitrary future schemas.
-- [ ] Document source-code execution trust, revision/channel selection, interruption behavior, recovery, and configuration/database compatibility limits. Do not claim binary rollback also rolls back state or application changes.
-- [ ] Add isolated verification for a successful self-update, an already-current revision, failed builds, invalid candidates, unwritable destinations, and failed activation. Prove that failures leave the existing executable runnable and user state untouched.
-- [ ] Document installation provenance and the new workflow. If prebuilt distribution is added later, verify artifact integrity before activation and retain the source-build path where supported.
+- [x] Define trusted upstream release and source policies, with an explicit override for deliberate custom builds. Resolve the selected release or source revision and show it before downloading or executing build code.
+- [x] Offer a non-mutating preview/check and explicit confirmation for applying an update; distinguish an already-current build from an unknown build identity rather than relying only on an unchanged package version string.
+- [x] Block release assets that are not provably newer than the running build, so a release built from the main branch cannot silently replace a newer development build; keep `--source git` and `--allow-downgrade` as explicit choices.
+- [x] Fetch and build in an isolated checkout with the lockfile honored. Do not modify the user's working checkout, discard local changes, or accidentally select unrelated build artifacts from an inherited target directory.
+- [x] Check required tools and destination permissions, report build/download failures clearly, and never invoke privilege escalation implicitly. Explain when an externally managed installation must be upgraded through its owner instead.
+- [x] Identify and display the actual executable being replaced, accounting for PATH copies and symlinks. Validate the candidate executable before activation, then atomically replace the intended binary on the same filesystem while preserving the previous working binary until activation succeeds.
+- [x] Serialize concurrent self-updates and define interaction with running updates, TUI sessions, and scheduled jobs. Preserve application configuration, state, and managed installations; do not assume new and old processes can safely share arbitrary future schemas.
+- [x] Document source-code execution trust, release digest trust, revision/channel selection, interruption behavior, recovery, and configuration/database compatibility limits. Do not claim binary rollback also rolls back state or application changes.
+- [x] Add isolated verification for a successful release update and source update, an already-current revision, release lag and downgrade protection, digest mismatch, missing assets, failed builds, invalid candidates, unwritable destinations, and failed activation. Prove that failures leave the existing executable runnable and user state untouched.
+- [x] Publish release assets with embedded provenance and SHA-256 sidecars; verify artifact integrity before activation and retain the source-build path where supported.
 
-**Success:** a source-installed Updatium can deliberately upgrade its own
-executable without a manual checkout/build/install sequence, while failure
-preserves the existing executable and does not reset application state.
+**Success:** a source- or release-installed Updatium can deliberately upgrade
+its own executable without a manual checkout/build/install sequence, while
+failure preserves the existing executable and does not reset application state.
+
+Both paths embed a Git revision and dirty marker; the release workflow passes
+the pushed commit explicitly. Self-update holds an exclusive operation lock,
+while application updates and the interactive TUI hold a shared lock. Pending
+application updates block activation. Failed builds, downloads, digest checks,
+and post-activation validation leave the previous executable runnable; the new
+binary is never run against the existing state database.
 
 ### P2 — Complete uninstall lifecycle
 

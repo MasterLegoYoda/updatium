@@ -3,12 +3,12 @@
 //! touches untrusted archives.
 
 use crate::config::{GlobalConfig, HomePaths, InstallCfg};
-use std::collections::HashMap;
-use std::sync::Arc;
 use crate::hash::collect_paths;
 use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 #[derive(Debug)]
 pub struct Publication {
     /// Paths published into current/ (relative to current/).
@@ -176,10 +176,7 @@ fn unzip(download: &Path, staging: &Path) -> Result<()> {
         std::io::copy(&mut zf, &mut out).context("extracting zip bytes")?;
         if let Some(mode) = zf.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &dest,
-                std::fs::Permissions::from_mode(mode & 0o7777),
-            );
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode & 0o7777));
         }
     }
     Ok(())
@@ -211,20 +208,38 @@ pub fn strip_single_root_dir(dir: &Path) -> Result<()> {
 pub(crate) fn activate_directory(staged: &Path, destination: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
 
-    let metadata = std::fs::symlink_metadata(staged)
-        .with_context(|| format!("activating {}: inspecting staging directory", destination.display()))?;
-    anyhow::ensure!(metadata.file_type().is_dir(), "activating {}: staging path is not a directory", destination.display());
+    let metadata = std::fs::symlink_metadata(staged).with_context(|| {
+        format!(
+            "activating {}: inspecting staging directory",
+            destination.display()
+        )
+    })?;
+    anyhow::ensure!(
+        metadata.file_type().is_dir(),
+        "activating {}: staging path is not a directory",
+        destination.display()
+    );
     match std::fs::symlink_metadata(destination) {
-        Ok(meta) => anyhow::ensure!(meta.file_type().is_dir(), "{} is not a directory", destination.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(error).with_context(|| format!("inspecting {}", destination.display())),
+        Ok(meta) => anyhow::ensure!(
+            meta.file_type().is_dir(),
+            "{} is not a directory",
+            destination.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspecting {}", destination.display()));
+        }
     }
     let exchange = renameat_with(CWD, staged, CWD, destination, RenameFlags::EXCHANGE);
     match exchange {
         Ok(()) => Ok(()),
-        Err(rustix::io::Errno::NOENT) => renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE)
-            .with_context(|| format!("activating {}", destination.display())),
-        Err(error) => Err(error).with_context(|| format!("atomically activating {}", destination.display())),
+        Err(rustix::io::Errno::NOENT) => {
+            renameat_with(CWD, staged, CWD, destination, RenameFlags::NOREPLACE)
+                .with_context(|| format!("activating {}", destination.display()))
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("atomically activating {}", destination.display()))
+        }
     }
 }
 
@@ -235,32 +250,52 @@ pub(crate) struct StagingDirectory {
 }
 
 impl StagingDirectory {
-    pub(crate) fn path(&self) -> &Path { self.directory.as_ref().expect("staging directory present").path() }
+    pub(crate) fn path(&self) -> &Path {
+        self.directory
+            .as_ref()
+            .expect("staging directory present")
+            .path()
+    }
 
     #[cfg(test)]
     fn keep(mut self) -> PathBuf {
-        self.directory.take().expect("staging directory present").keep()
+        self.directory
+            .take()
+            .expect("staging directory present")
+            .keep()
     }
 }
 
 impl Drop for StagingDirectory {
-    fn drop(&mut self) { let _ = std::fs::remove_file(&self.marker); }
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.marker);
+    }
 }
 
 /// Create an independently owned staging directory beside the destination.
 pub(crate) fn stage_directory(destination: &Path) -> Result<StagingDirectory> {
-    let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let directory = tempfile::Builder::new().prefix(".updatium-staging-").tempdir_in(parent)
+    let directory = tempfile::Builder::new()
+        .prefix(".updatium-staging-")
+        .tempdir_in(parent)
         .with_context(|| format!("creating staging directory in {}", parent.display()))?;
     let marker = directory.path().with_extension("owner");
     use std::io::Write as _;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&marker)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
         .with_context(|| format!("creating staging marker {}", marker.display()))?;
     file.write_all(b"updatium-staging-v1\n")?;
-    Ok(StagingDirectory { directory: Some(directory), marker })
+    Ok(StagingDirectory {
+        directory: Some(directory),
+        marker,
+    })
 }
-
 
 fn copy_matched(
     src_root: &Path,
@@ -431,11 +466,16 @@ pub fn install_appimage(download: &Path, filename: &str, target: &Path) -> Resul
     );
     std::fs::create_dir_all(target).with_context(|| format!("creating {}", target.display()))?;
     let dest = target.join(safe_name);
-    let tmp = tempfile::Builder::new().prefix(".updatium-appimage-").tempfile_in(target)?;
-    std::fs::copy(download, tmp.path()).with_context(|| format!("copying into {}", tmp.path().display()))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".updatium-appimage-")
+        .tempfile_in(target)?;
+    std::fs::copy(download, tmp.path())
+        .with_context(|| format!("copying into {}", tmp.path().display()))?;
     use std::os::unix::fs::PermissionsExt;
-    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
-    tmp.persist(&dest).with_context(|| format!("activating {}", dest.display()))?;
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    tmp.persist(&dest)
+        .with_context(|| format!("activating {}", dest.display()))?;
     Ok(dest)
 }
 
@@ -533,7 +573,11 @@ impl Installer for ArchiveInstaller {
         if let Some(on_extracted) = ctx.on_extracted {
             on_extracted();
         }
-        let pubn = publish_from_staging(staging.path(), ctx.cfg, &ctx.home.install_current(ctx.app_id))?;
+        let pubn = publish_from_staging(
+            staging.path(),
+            ctx.cfg,
+            &ctx.home.install_current(ctx.app_id),
+        )?;
         Ok(InstallOutcome {
             actions: vec![format!("published {} artifacts", pubn.published.len())],
             exec_hint: None,
@@ -553,7 +597,11 @@ impl Installer for DirInstaller {
         let Some(checkout) = ctx.checkout else {
             bail!("install.type dir requires a source-build checkout");
         };
-        let pubn = publish_from_checkout(checkout, ctx.artifacts, &ctx.home.install_current(ctx.app_id))?;
+        let pubn = publish_from_checkout(
+            checkout,
+            ctx.artifacts,
+            &ctx.home.install_current(ctx.app_id),
+        )?;
         Ok(InstallOutcome {
             actions: vec![format!("published {} artifacts", pubn.published.len())],
             exec_hint: None,
@@ -590,11 +638,7 @@ impl Installer for DebInstaller {
         let Some(download) = ctx.download else {
             bail!("deb install requires a downloaded asset");
         };
-        let template = ctx
-            .cfg
-            .install_cmd
-            .clone()
-            .unwrap_or_else(default_deb_cmd);
+        let template = ctx.cfg.install_cmd.clone().unwrap_or_else(default_deb_cmd);
         anyhow::ensure!(!template.is_empty(), "deb install_cmd must not be empty");
         let download_str = download.to_string_lossy().into_owned();
         let mut substituted = false;
@@ -665,7 +709,10 @@ struct PluginInstallOut {
 
 impl ExternalInstaller {
     async fn invoke(&self, subcommand: &str, stdin_json: Option<&str>) -> Result<String> {
-        let argv = vec![self.path.to_string_lossy().into_owned(), subcommand.to_string()];
+        let argv = vec![
+            self.path.to_string_lossy().into_owned(),
+            subcommand.to_string(),
+        ];
         let out = crate::exec::run_with_stdin(
             &argv,
             None,
@@ -872,10 +919,26 @@ pub struct PluginInfo {
 /// Registry contents for `updatium plugins`: builtins first, externals after.
 pub fn describe_registry(global: &GlobalConfig) -> Vec<PluginInfo> {
     let mut out = vec![
-        PluginInfo { key: "appimage".into(), kind: "builtin", path: None },
-        PluginInfo { key: "archive".into(), kind: "builtin", path: None },
-        PluginInfo { key: "dir".into(), kind: "builtin", path: None },
-        PluginInfo { key: "deb".into(), kind: "builtin", path: None },
+        PluginInfo {
+            key: "appimage".into(),
+            kind: "builtin",
+            path: None,
+        },
+        PluginInfo {
+            key: "archive".into(),
+            kind: "builtin",
+            path: None,
+        },
+        PluginInfo {
+            key: "dir".into(),
+            kind: "builtin",
+            path: None,
+        },
+        PluginInfo {
+            key: "deb".into(),
+            kind: "builtin",
+            path: None,
+        },
     ];
     let mut ext: Vec<_> = discover_external(global)
         .into_iter()
@@ -973,34 +1036,75 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("app.zip");
         let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
-        zip.start_file("root/bin/tool", zip::write::SimpleFileOptions::default().unix_permissions(0o750)).unwrap();
+        zip.start_file(
+            "root/bin/tool",
+            zip::write::SimpleFileOptions::default().unix_permissions(0o750),
+        )
+        .unwrap();
         zip.write_all(b"#!/bin/sh\nprintf working").unwrap();
-        zip.start_file("root/share/readme", zip::write::SimpleFileOptions::default().unix_permissions(0o644)).unwrap();
+        zip.start_file(
+            "root/share/readme",
+            zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+        )
+        .unwrap();
         zip.write_all(b"ordinary file").unwrap();
         zip.finish().unwrap();
 
         let staging = dir.path().join("extracted");
         extract_archive(&archive, &staging).unwrap();
         for (name, expected) in [("root/bin/tool", 0o750), ("root/share/readme", 0o644)] {
-            assert_eq!(std::fs::metadata(staging.join(name)).unwrap().permissions().mode() & 0o777, expected);
+            assert_eq!(
+                std::fs::metadata(staging.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                expected
+            );
         }
 
         let home = HomePaths::resolve(Some(dir.path())).unwrap();
-        let install = InstallCfg { kind: crate::config::InstallType::Archive, bin_glob: vec!["bin/**".into(), "share/**".into()], ..Default::default() };
+        let install = InstallCfg {
+            kind: crate::config::InstallType::Archive,
+            bin_glob: vec!["bin/**".into(), "share/**".into()],
+            ..Default::default()
+        };
         let extra = serde_json::json!({});
         let ctx = InstallCtx {
-            app_id: "demo", version: "1.0.0", cfg: &install, extra: &extra,
-            download: Some(&archive), filename: Some("app.zip"), checkout: None,
-            artifacts: &[], home: &home, on_extracted: None,
+            app_id: "demo",
+            version: "1.0.0",
+            cfg: &install,
+            extra: &extra,
+            download: Some(&archive),
+            filename: Some("app.zip"),
+            checkout: None,
+            artifacts: &[],
+            home: &home,
+            on_extracted: None,
         };
         let outcome = ArchiveInstaller.install(&ctx).await.unwrap();
-        assert_eq!(outcome.publication.unwrap().published, ["bin/tool", "share/readme"]);
+        assert_eq!(
+            outcome.publication.unwrap().published,
+            ["bin/tool", "share/readme"]
+        );
         let current = home.install_current("demo");
         for (name, expected) in [("bin/tool", 0o750), ("share/readme", 0o644)] {
-            assert_eq!(std::fs::metadata(current.join(name)).unwrap().permissions().mode() & 0o777, expected);
+            assert_eq!(
+                std::fs::metadata(current.join(name))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                expected
+            );
         }
-        assert_eq!(std::fs::read(current.join("share/readme")).unwrap(), b"ordinary file");
-        let output = std::process::Command::new(current.join("bin/tool")).output().unwrap();
+        assert_eq!(
+            std::fs::read(current.join("share/readme")).unwrap(),
+            b"ordinary file"
+        );
+        let output = std::process::Command::new(current.join("bin/tool"))
+            .output()
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"working");
     }
@@ -1095,22 +1199,40 @@ mod tests {
         header.set_size(b"installed".len() as u64);
         header.set_mode(0o644);
         header.set_cksum();
-        tar.append_data(&mut header, "root/bin/tool", b"installed".as_slice()).unwrap();
+        tar.append_data(&mut header, "root/bin/tool", b"installed".as_slice())
+            .unwrap();
         tar.into_inner().unwrap().finish().unwrap();
         let prior = home.installs().join("demo/.staging-1.0.0");
         std::fs::create_dir_all(&prior).unwrap();
         std::fs::write(prior.join("sentinel"), b"leave intact").unwrap();
-        let install = InstallCfg { kind: crate::config::InstallType::Archive, bin_glob: vec!["bin/*".into()], ..Default::default() };
+        let install = InstallCfg {
+            kind: crate::config::InstallType::Archive,
+            bin_glob: vec!["bin/*".into()],
+            ..Default::default()
+        };
         let extra = serde_json::json!({});
         let ctx = InstallCtx {
-            app_id: "demo", version: "1.0.0", cfg: &install, extra: &extra,
-            download: Some(&archive), filename: Some("asset.tar.gz"), checkout: None,
-            artifacts: &[], home: &home, on_extracted: None,
+            app_id: "demo",
+            version: "1.0.0",
+            cfg: &install,
+            extra: &extra,
+            download: Some(&archive),
+            filename: Some("asset.tar.gz"),
+            checkout: None,
+            artifacts: &[],
+            home: &home,
+            on_extracted: None,
         };
         let outcome = ArchiveInstaller.install(&ctx).await.unwrap();
         assert_eq!(outcome.publication.unwrap().published, ["bin/tool"]);
-        assert_eq!(std::fs::read(home.install_current("demo").join("bin/tool")).unwrap(), b"installed");
-        assert_eq!(std::fs::read(prior.join("sentinel")).unwrap(), b"leave intact");
+        assert_eq!(
+            std::fs::read(home.install_current("demo").join("bin/tool")).unwrap(),
+            b"installed"
+        );
+        assert_eq!(
+            std::fs::read(prior.join("sentinel")).unwrap(),
+            b"leave intact"
+        );
     }
 
     #[test]
@@ -1122,28 +1244,52 @@ mod tests {
         std::fs::create_dir_all(source.join("bin/nested")).unwrap();
         std::fs::create_dir_all(source.join(".git")).unwrap();
         std::fs::write(source.join("bin/tool"), b"#!/bin/sh\nprintf working").unwrap();
-        std::fs::set_permissions(source.join("bin/tool"), std::fs::Permissions::from_mode(0o751)).unwrap();
+        std::fs::set_permissions(
+            source.join("bin/tool"),
+            std::fs::Permissions::from_mode(0o751),
+        )
+        .unwrap();
         std::fs::write(source.join("bin/nested/data"), b"artifact data").unwrap();
         std::fs::write(source.join("ignore"), b"not selected").unwrap();
         std::fs::write(source.join(".git/config"), b"not published").unwrap();
         symlink("tool", source.join("bin/link")).unwrap();
         let patterns = vec!["bin/**".into(), "bin/*".into(), ".git/**".into()];
-        let install = InstallCfg { kind: crate::config::InstallType::Archive, bin_glob: patterns.clone(), ..Default::default() };
+        let install = InstallCfg {
+            kind: crate::config::InstallType::Archive,
+            bin_glob: patterns.clone(),
+            ..Default::default()
+        };
 
         for archive in [true, false] {
-            let current = dir.path().join(if archive { "archive/current" } else { "checkout/current" });
+            let current = dir.path().join(if archive {
+                "archive/current"
+            } else {
+                "checkout/current"
+            });
             let publication = if archive {
                 publish_from_staging(&source, &install, &current).unwrap()
             } else {
                 publish_from_checkout(&source, &patterns, &current).unwrap()
             };
             assert_eq!(publication.published, ["bin/nested/data", "bin/tool"]);
-            assert_eq!(std::fs::read(current.join("bin/nested/data")).unwrap(), b"artifact data");
+            assert_eq!(
+                std::fs::read(current.join("bin/nested/data")).unwrap(),
+                b"artifact data"
+            );
             assert!(!current.join("ignore").exists());
             assert!(!current.join(".git/config").exists());
             assert!(!current.join("bin/link").exists());
-            assert_eq!(std::fs::metadata(current.join("bin/tool")).unwrap().permissions().mode() & 0o111, 0o111);
-            let output = std::process::Command::new(current.join("bin/tool")).output().unwrap();
+            assert_eq!(
+                std::fs::metadata(current.join("bin/tool"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0o111
+            );
+            let output = std::process::Command::new(current.join("bin/tool"))
+                .output()
+                .unwrap();
             assert!(output.status.success());
             assert_eq!(output.stdout, b"working");
         }
@@ -1383,7 +1529,10 @@ mod plugin_tests {
             Ok(_) => panic!("'nope' must not resolve"),
         };
         assert!(err.contains("unknown installer 'nope'"), "{err}");
-        assert!(err.contains("appimage") && err.contains("archive") && err.contains("dir"), "{err}");
+        assert!(
+            err.contains("appimage") && err.contains("archive") && err.contains("dir"),
+            "{err}"
+        );
         assert!(err.contains("deb"), "{err}");
     }
 
@@ -1421,7 +1570,11 @@ mod plugin_tests {
         let outcome = DebInstaller.install(&ctx).await.unwrap();
         assert!(outcome.publication.is_none());
         assert!(outcome.exec_hint.is_none());
-        assert!(outcome.actions[0].contains("tool_1.0_amd64.deb"), "{:?}", outcome.actions);
+        assert!(
+            outcome.actions[0].contains("tool_1.0_amd64.deb"),
+            "{:?}",
+            outcome.actions
+        );
         assert_eq!(
             std::fs::read_to_string(&marker).unwrap().trim(),
             package.to_string_lossy()
@@ -1496,7 +1649,11 @@ mod plugin_tests {
         let g = test_global(dir.path());
         let idir = g.home.installers_d();
         std::fs::create_dir_all(&idir).unwrap();
-        write_plugin(&idir, "mytool", r#"{"protocol":2,"id":"mytool","verbs":["install"]}"#);
+        write_plugin(
+            &idir,
+            "mytool",
+            r#"{"protocol":2,"id":"mytool","verbs":["install"]}"#,
+        );
         std::fs::write(idir.join("notexec.txt"), "plain data").unwrap();
         // A directory must never register even if named plausibly.
         std::fs::create_dir_all(idir.join("subdir-plugin")).unwrap();

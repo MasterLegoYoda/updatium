@@ -75,7 +75,6 @@ pub struct InstalledInfo {
     pub diagnostic: Option<String>,
 }
 
-
 #[derive(Debug, Clone)]
 pub struct CheckReport {
     pub app: String,
@@ -140,11 +139,15 @@ pub(crate) fn ensure_same_version_class(kind: &SourceKind, a: &str, b: &str) -> 
     if matches!(kind, SourceKind::Apt(_)) {
         for version in [a, b] {
             if !provider::apt::valid_version(version) {
-                bail!("invalid Debian version {version:?}; configure installed_version_cmd to return the full package version including epoch and revision");
+                bail!(
+                    "invalid Debian version {version:?}; configure installed_version_cmd to return the full package version including epoch and revision"
+                );
             }
         }
     } else if !crate::version::same_version_class(a, b) {
-        bail!("incompatible version formats {a:?} and {b:?}; constrain releases with tag_regex, ref_regex, version_capture, or branch_regex and ensure installed_version_cmd uses the same format");
+        bail!(
+            "incompatible version formats {a:?} and {b:?}; constrain releases with tag_regex, ref_regex, version_capture, or branch_regex and ensure installed_version_cmd uses the same format"
+        );
     }
     Ok(())
 }
@@ -237,18 +240,19 @@ impl Engine {
 
         // Phase 1: concurrent provider checks.
         let fetched: Vec<(AppFile, Result<Vec<Release>>)> =
-            futures::stream::iter(apps.into_iter().map(|app| {
-                async move {
-                    if !app.enabled {
-                        return (app, Ok(Vec::new()));
-                    }
-                    let src = self.app_source(&app);
-                    let res = match (provider::lookup_btree(&self.registry, &app.provider), self.app_http(&app)) {
-                        (Ok(p), Ok(http)) => p.check(&src, &http).await,
-                        (Err(e), _) | (_, Err(e)) => Err(e),
-                    };
-                    (app, res)
+            futures::stream::iter(apps.into_iter().map(|app| async move {
+                if !app.enabled {
+                    return (app, Ok(Vec::new()));
                 }
+                let src = self.app_source(&app);
+                let res = match (
+                    provider::lookup_btree(&self.registry, &app.provider),
+                    self.app_http(&app),
+                ) {
+                    (Ok(p), Ok(http)) => p.check(&src, &http).await,
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+                (app, res)
             }))
             .buffer_unordered(parallel)
             .collect()
@@ -282,7 +286,9 @@ impl Engine {
                     });
                 }
                 Ok(mut releases) => {
-                    releases.sort_by(|a, b| compare_app_versions(&app.source_kind, &b.version, &a.version));
+                    releases.sort_by(|a, b| {
+                        compare_app_versions(&app.source_kind, &b.version, &a.version)
+                    });
                     releases.dedup_by(|a, b| a.version == b.version);
                     let versions: Vec<String> =
                         releases.iter().map(|r| r.version.clone()).collect();
@@ -300,7 +306,9 @@ impl Engine {
                     // previously seen version from the current result set.
                     let latest = versions.first().cloned();
                     let mut status = if let Some(version) = self.pending_update(&app.id)? {
-                        Status::Error(format!("update to {version} is incomplete or still running; installed state may be stale"))
+                        Status::Error(format!(
+                            "update to {version} is incomplete or still running; installed state may be stale"
+                        ))
                     } else if pending {
                         Status::NeedsApproval
                     } else if let Some(diagnostic) = &info.diagnostic {
@@ -309,22 +317,24 @@ impl Engine {
                         match (&installed, &latest) {
                             (_, None) => Status::NeverChecked,
                             (None, Some(_)) => Status::NeverChecked,
-                            (Some(i), Some(l)) => match compare_app_versions(&app.source_kind, l, i) {
-                                std::cmp::Ordering::Greater => {
-                                    let _ = self.store.event(
-                                        "update_available",
-                                        Some(&app.id),
-                                        Some(
-                                            &serde_json::json!({
-                                                "installed": i, "latest": l
-                                            })
-                                            .to_string(),
-                                        ),
-                                    );
-                                    Status::UpdateAvailable
+                            (Some(i), Some(l)) => {
+                                match compare_app_versions(&app.source_kind, l, i) {
+                                    std::cmp::Ordering::Greater => {
+                                        let _ = self.store.event(
+                                            "update_available",
+                                            Some(&app.id),
+                                            Some(
+                                                &serde_json::json!({
+                                                    "installed": i, "latest": l
+                                                })
+                                                .to_string(),
+                                            ),
+                                        );
+                                        Status::UpdateAvailable
+                                    }
+                                    _ => Status::Ok,
                                 }
-                                _ => Status::Ok,
-                            },
+                            }
                         }
                     };
                     if matches!(status, Status::UpdateAvailable | Status::NeverChecked) {
@@ -342,7 +352,9 @@ impl Engine {
                         installed,
                         installed_source: info.source,
                         installed_diagnostic: info.diagnostic,
-                        release_url: releases.first().and_then(|release| release.release_url.clone()),
+                        release_url: releases
+                            .first()
+                            .and_then(|release| release.release_url.clone()),
                         latest,
                         status,
                     });
@@ -413,7 +425,10 @@ impl Engine {
     }
 
     pub async fn update_bulk_with_progress(
-        &self, id: &str, o: &UpdateOpts, progress: ProgressCallback<'_>,
+        &self,
+        id: &str,
+        o: &UpdateOpts,
+        progress: ProgressCallback<'_>,
     ) -> Result<UpdateReport> {
         self.update_inner(id, o, progress, true).await
     }
@@ -429,24 +444,39 @@ impl Engine {
     }
 
     async fn update_inner(
-        &self, id: &str, o: &UpdateOpts, progress: ProgressCallback<'_>, bulk: bool,
+        &self,
+        id: &str,
+        o: &UpdateOpts,
+        progress: ProgressCallback<'_>,
+        bulk: bool,
     ) -> Result<UpdateReport> {
+        // Updates hold a shared operation lock; self-update needs the exclusive
+        // lock and therefore cannot replace the executable mid-update.
+        let _operation = crate::lock::try_shared(&self.home, "an update")?;
         progress(UpdateProgress::Stage("Checking for updates"));
         // Step 1: pick target version.
         // Lock before reading configuration so untracking cannot race an update.
         let _lock = self.lock_app(id)?;
-        let app = self.load_apps()?.into_iter().find(|a| a.id == id)
+        let app = self
+            .load_apps()?
+            .into_iter()
+            .find(|a| a.id == id)
             .with_context(|| format!("unknown app '{id}'"))?;
         anyhow::ensure!(app.enabled, "app '{id}' is disabled");
         // Ensure the FK target row exists even when update runs without a prior
         // check.
-        self.store.sync_apps(&[(app.id.as_str(), app.provider.as_str(), app.enabled)])?;
+        self.store
+            .sync_apps(&[(app.id.as_str(), app.provider.as_str(), app.enabled)])?;
         let pending = self.store.pending_update(id)?;
         if let Some(version) = &pending {
             if !o.force && !o.dry_run {
                 return Ok(UpdateReport {
-                    app: id.to_owned(), from: self.installed_for(&app).await, to: Some(version.clone()),
-                    failed: Some(format!("previous update to {version} failed or was interrupted; installation state is uncertain. Inspect the installation and history, then use --force to retry")),
+                    app: id.to_owned(),
+                    from: self.installed_for(&app).await,
+                    to: Some(version.clone()),
+                    failed: Some(format!(
+                        "previous update to {version} failed or was interrupted; installation state is uncertain. Inspect the installation and history, then use --force to retry"
+                    )),
                     ..Default::default()
                 });
             }
@@ -461,10 +491,21 @@ impl Engine {
             SourceKind::External { .. } => matches!(app.install.kind, InstallType::None),
             _ => false,
         };
-        if !track_only && app.installed_version_cmd.is_some() && info.source == InstalledSource::Unknown && !o.force && !o.dry_run {
+        if !track_only
+            && app.installed_version_cmd.is_some()
+            && info.source == InstalledSource::Unknown
+            && !o.force
+            && !o.dry_run
+        {
             return Ok(UpdateReport {
-                app: id.to_owned(), from: None,
-                failed: Some(format!("{}. Fix the probe or use --force after inspection", info.diagnostic.as_deref().unwrap_or("installed state is unknown"))),
+                app: id.to_owned(),
+                from: None,
+                failed: Some(format!(
+                    "{}. Fix the probe or use --force after inspection",
+                    info.diagnostic
+                        .as_deref()
+                        .unwrap_or("installed state is unknown")
+                )),
                 ..Default::default()
             });
         }
@@ -472,15 +513,23 @@ impl Engine {
 
         let mut releases = match self.check_one_versions(&app).await {
             Ok(releases) => releases,
-            Err(error) => return Ok(UpdateReport {
-                app: id.to_owned(), from, warnings: probe_warnings,
-                failed: Some(format!("checking '{id}': {error:#}")), ..Default::default()
-            }),
+            Err(error) => {
+                return Ok(UpdateReport {
+                    app: id.to_owned(),
+                    from,
+                    warnings: probe_warnings,
+                    failed: Some(format!("checking '{id}': {error:#}")),
+                    ..Default::default()
+                });
+            }
         };
         if let Err(error) = validate_versions(&app, &releases, from.as_deref()) {
             return Ok(UpdateReport {
-                app: id.to_owned(), from, warnings: probe_warnings,
-                failed: Some(format!("{error:#}")), ..Default::default()
+                app: id.to_owned(),
+                from,
+                warnings: probe_warnings,
+                failed: Some(format!("{error:#}")),
+                ..Default::default()
             });
         }
         releases.sort_by(|a, b| compare_app_versions(&app.source_kind, &b.version, &a.version));
@@ -491,18 +540,33 @@ impl Engine {
         let mut chosen = None;
         let mut blocked = None;
         for release in &releases {
-            if !o.force && from.as_deref().is_some_and(|i| compare_app_versions(&app.source_kind, &release.version, i) != std::cmp::Ordering::Greater) {
+            if !o.force
+                && from.as_deref().is_some_and(|i| {
+                    compare_app_versions(&app.source_kind, &release.version, i)
+                        != std::cmp::Ordering::Greater
+                })
+            {
                 continue;
             }
             match crate::policy::reason(&app, &release.version, bulk) {
-                Ok(None) => { chosen = Some(release.clone()); break; }
-                Ok(Some(reason)) => {
-                    if blocked.is_none() { blocked = Some(format!("{}: {reason}", release.version)); }
+                Ok(None) => {
+                    chosen = Some(release.clone());
+                    break;
                 }
-                Err(error) => return Ok(UpdateReport {
-                    app: id.to_owned(), from, warnings: probe_warnings,
-                    failed: Some(format!("update policy: {error:#}")), ..Default::default()
-                }),
+                Ok(Some(reason)) => {
+                    if blocked.is_none() {
+                        blocked = Some(format!("{}: {reason}", release.version));
+                    }
+                }
+                Err(error) => {
+                    return Ok(UpdateReport {
+                        app: id.to_owned(),
+                        from,
+                        warnings: probe_warnings,
+                        failed: Some(format!("update policy: {error:#}")),
+                        ..Default::default()
+                    });
+                }
             }
         }
 
@@ -533,9 +597,18 @@ impl Engine {
         // Arbitrary apply commands and external installers do not guarantee that
         // they install the selected version. Never claim to enforce a target
         // restriction when the application mechanism can ignore it.
-        if !track_only && (app.policy.pin.is_some() || app.policy.range.is_some() || !app.policy.skip.is_empty())
-            && (matches!(app.source_kind, SourceKind::Command(_) | SourceKind::Apt(_) | SourceKind::Flatpak(_) | SourceKind::DockerRegistry(_) | SourceKind::External { .. })
-                || matches!(app.install.kind, InstallType::External(_)))
+        if !track_only
+            && (app.policy.pin.is_some()
+                || app.policy.range.is_some()
+                || !app.policy.skip.is_empty())
+            && (matches!(
+                app.source_kind,
+                SourceKind::Command(_)
+                    | SourceKind::Apt(_)
+                    | SourceKind::Flatpak(_)
+                    | SourceKind::DockerRegistry(_)
+                    | SourceKind::External { .. }
+            ) || matches!(app.install.kind, InstallType::External(_)))
         {
             return Ok(UpdateReport {
                 app: id.to_owned(), from, to: Some(target.version), warnings: probe_warnings,
@@ -559,7 +632,10 @@ impl Engine {
         }
         if track_only {
             rep.track_only = true;
-            rep.actions.push(format!("track-only: observed {}; no installation performed", target.version));
+            rep.actions.push(format!(
+                "track-only: observed {}; no installation performed",
+                target.version
+            ));
             return Ok(rep);
         }
 
@@ -579,15 +655,22 @@ impl Engine {
         // Only previously recorded managed trees qualify; an adopted path or a
         // stale/interrupted update is not evidence of a restorable installation.
         if pending.is_none() && self.managed_tree(&app)? {
-            if let Some(version) = self.store.state(id)?.and_then(|state| state.installed_version) {
+            if let Some(version) = self
+                .store
+                .state(id)?
+                .and_then(|state| state.installed_version)
+            {
                 if let Err(error) = crate::retention::record(&self.home, id, &version) {
-                    rep.failed = Some(format!("could not retain the current managed installation: {error:#}; no update was applied"));
+                    rep.failed = Some(format!(
+                        "could not retain the current managed installation: {error:#}; no update was applied"
+                    ));
                     return Ok(rep);
                 }
-                rep.actions.push(format!("retained managed installation {version} (up to two snapshots)"));
+                rep.actions.push(format!(
+                    "retained managed installation {version} (up to two snapshots)"
+                ));
             }
         }
-
 
         self.store.begin_update(id, &target.version)?;
         self.store.event(
@@ -597,14 +680,22 @@ impl Engine {
         )?;
 
         let mut effects_started = false;
-        let result = self.pipeline(&app, &target, &mut rep, progress, &mut effects_started).await;
+        let result = self
+            .pipeline(&app, &target, &mut rep, progress, &mut effects_started)
+            .await;
         if let Err(error) = result {
             let msg = format!("{error:#}");
             if rep.installed {
-                self.integration_failure(&app.id, &mut rep, format!("post-install completion: {msg}"));
+                self.integration_failure(
+                    &app.id,
+                    &mut rep,
+                    format!("post-install completion: {msg}"),
+                );
             } else {
                 rep.failed = Some(if effects_started {
-                    format!("{msg} (installation may have changed; no rollback is implied). Inspect the installation and history before retrying with --force")
+                    format!(
+                        "{msg} (installation may have changed; no rollback is implied). Inspect the installation and history before retrying with --force"
+                    )
                 } else {
                     format!("{msg} (installation may have changed; no rollback is implied)")
                 });
@@ -621,14 +712,23 @@ impl Engine {
                     }
                     Err(error) => {
                         rep.verified = Some(false);
-                        self.integration_failure(id, &mut rep, format!("post-install health check failed: {error:#}"));
+                        self.integration_failure(
+                            id,
+                            &mut rep,
+                            format!("post-install health check failed: {error:#}"),
+                        );
                     }
                 }
             }
         }
-        if (pending.is_none() || rep.failed.is_none()) && (!effects_started || rep.failed.is_none()) && (!rep.installed || rep.recorded) {
+        if (pending.is_none() || rep.failed.is_none())
+            && (!effects_started || rep.failed.is_none())
+            && (!rep.installed || rep.recorded)
+        {
             if let Err(error) = self.store.finish_update(id) {
-                let detail = format!("could not finalize update bookkeeping: {error:#}; inspect the installation and retry with --force");
+                let detail = format!(
+                    "could not finalize update bookkeeping: {error:#}; inspect the installation and retry with --force"
+                );
                 if rep.installed {
                     self.integration_failure(id, &mut rep, detail);
                 } else if let Some(failed) = &mut rep.failed {
@@ -644,44 +744,81 @@ impl Engine {
     /// The target must have been recorded by a supported builtin installer.
     fn managed_tree(&self, app: &AppFile) -> Result<bool> {
         let supported = match &app.source_kind {
-            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => matches!(app.install.kind, InstallType::Archive),
+            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => {
+                matches!(app.install.kind, InstallType::Archive)
+            }
             SourceKind::SourceBuild(sb) => sb.install_dir.is_none(),
             _ => false,
         };
-        if !supported { return Ok(false); }
+        if !supported {
+            return Ok(false);
+        }
         let current = self.home.install_current(&app.id);
-        let current = if current.is_absolute() { current } else { std::env::current_dir()?.join(current) };
-        Ok(self.store.install_target(&app.id)?.is_some_and(|(path, is_dir)| is_dir && path == current))
+        let current = if current.is_absolute() {
+            current
+        } else {
+            std::env::current_dir()?.join(current)
+        };
+        Ok(self
+            .store
+            .install_target(&app.id)?
+            .is_some_and(|(path, is_dir)| is_dir && path == current))
     }
 
     /// List snapshots only for a currently recorded managed installation.
     pub fn rollback_versions(&self, id: &str) -> Result<Vec<String>> {
         let _lock = self.lock_app(id)?;
-        let app = self.load_apps()?.into_iter().find(|app| app.id == id)
+        let app = self
+            .load_apps()?
+            .into_iter()
+            .find(|app| app.id == id)
             .with_context(|| format!("unknown app '{id}'"))?;
-        anyhow::ensure!(self.managed_tree(&app)?, "rollback is unavailable: no recorded managed archive or directory installation; inspect external state and restore from its own backup");
+        anyhow::ensure!(
+            self.managed_tree(&app)?,
+            "rollback is unavailable: no recorded managed archive or directory installation; inspect external state and restore from its own backup"
+        );
         crate::retention::list(&self.home, id)
     }
 
     /// Restore a retained managed tree; external effects and data are untouched.
     pub fn rollback(&self, id: &str, requested: Option<&str>) -> Result<String> {
         let _lock = self.lock_app(id)?;
-        let app = self.load_apps()?.into_iter().find(|app| app.id == id)
+        let app = self
+            .load_apps()?
+            .into_iter()
+            .find(|app| app.id == id)
             .with_context(|| format!("unknown app '{id}'"))?;
-        anyhow::ensure!(self.managed_tree(&app)?, "rollback is unavailable: no recorded managed archive or directory installation; inspect external state and restore from its own backup");
+        anyhow::ensure!(
+            self.managed_tree(&app)?,
+            "rollback is unavailable: no recorded managed archive or directory installation; inspect external state and restore from its own backup"
+        );
         let versions = crate::retention::list(&self.home, id)?;
-        let version = requested.or_else(|| versions.first().map(String::as_str))
+        let version = requested
+            .or_else(|| versions.first().map(String::as_str))
             .context("no retained versions available")?;
-        anyhow::ensure!(versions.iter().any(|entry| entry == version), "no retained version {version:?}");
+        anyhow::ensure!(
+            versions.iter().any(|entry| entry == version),
+            "no retained version {version:?}"
+        );
         self.store.begin_update(id, version)?;
         crate::retention::rollback(&self.home, id, version)
             .context("rollback failed; inspect installation and history before retrying")?;
         let current = self.home.install_current(id);
-        let current = if current.is_absolute() { current } else { std::env::current_dir()?.join(current) };
+        let current = if current.is_absolute() {
+            current
+        } else {
+            std::env::current_dir()?.join(current)
+        };
         self.store.record_install(id, version, Some((&current, true)))
             .context("rollback restored files but recording failed; installation state remains uncertain")?;
-        self.store.event("rollback_ok", Some(id), Some(&serde_json::json!({"version": version}).to_string()))?;
-        self.store.finish_update(id).context("rollback restored files but finalizing state failed")?;
+        self.store.event(
+            "rollback_ok",
+            Some(id),
+            Some(&serde_json::json!({"version": version}).to_string()),
+        )?;
+        self.store
+            .finish_update(id)
+            .context("rollback restored files but finalizing state failed")?;
         Ok(version.to_owned())
     }
 
@@ -694,17 +831,37 @@ impl Engine {
         match &app.source_kind {
             SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => {}
             SourceKind::SourceBuild(sb) => {
-                let checkout = sb.source_dir.as_deref().map(crate::config::expand_tilde)
+                let checkout = sb
+                    .source_dir
+                    .as_deref()
+                    .map(crate::config::expand_tilde)
                     .unwrap_or_else(|| self.home.src().join(&app.id));
-                actions.push(format!("clone/fetch {} into {}", sb.repo_url, checkout.display()));
+                actions.push(format!(
+                    "clone/fetch {} into {}",
+                    sb.repo_url,
+                    checkout.display()
+                ));
                 actions.push(format!("checkout --detach {}", target.version));
-                for step in &sb.build.steps { actions.push(format!("build command: {}", step.join(" "))); }
-                for step in &sb.build.install_steps { actions.push(format!("install command ({{install_dir}} is a staging path): {}", step.join(" "))); }
+                for step in &sb.build.steps {
+                    actions.push(format!("build command: {}", step.join(" ")));
+                }
+                for step in &sb.build.install_steps {
+                    actions.push(format!(
+                        "install command ({{install_dir}} is a staging path): {}",
+                        step.join(" ")
+                    ));
+                }
                 if let Some(dir) = &sb.install_dir {
-                    actions.push(format!("replace installation directory {}", crate::config::expand_tilde(dir).display()));
+                    actions.push(format!(
+                        "replace installation directory {}",
+                        crate::config::expand_tilde(dir).display()
+                    ));
                     actions.push("automatic rollback is unavailable for external install directories; restore from your own backup".into());
                 } else {
-                    actions.push(format!("publish selected artifacts to {}", self.home.install_current(&app.id).display()));
+                    actions.push(format!(
+                        "publish selected artifacts to {}",
+                        self.home.install_current(&app.id).display()
+                    ));
                 }
                 actions.push("build commands may change additional files or application data; rollback does not undo those changes".into());
             }
@@ -734,28 +891,58 @@ impl Engine {
         if !matches!(app.source_kind, SourceKind::SourceBuild(_)) {
             match &app.install.kind {
                 InstallType::Appimage => {
-                    let target_dir = app.install.target.as_deref().map(crate::config::expand_tilde)
+                    let target_dir = app
+                        .install
+                        .target
+                        .as_deref()
+                        .map(crate::config::expand_tilde)
                         .unwrap_or_else(|| self.home.default_appimage_target());
                     actions.push(format!("install AppImage in {}", target_dir.display()));
                     actions.push("automatic rollback is unavailable for AppImages; preserve a backup of the previous executable before updating".into());
                 }
-                InstallType::Archive | InstallType::Dir => actions.push(format!("publish selected artifacts to {}", self.home.install_current(&app.id).display())),
+                InstallType::Archive | InstallType::Dir => actions.push(format!(
+                    "publish selected artifacts to {}",
+                    self.home.install_current(&app.id).display()
+                )),
                 InstallType::Deb => actions.push("install .deb package".into()),
-                InstallType::None => {},
-                InstallType::External(n) => actions.push(format!("install via external installer '{n}'")),
+                InstallType::None => {}
+                InstallType::External(n) => {
+                    actions.push(format!("install via external installer '{n}'"))
+                }
             }
         }
         if !app.install.link_bins.is_empty() {
-            actions.push(format!("link binaries [{}] in {}", app.install.link_bins.join(", "), self.home.local_bin.display()));
+            actions.push(format!(
+                "link binaries [{}] in {}",
+                app.install.link_bins.join(", "),
+                self.home.local_bin.display()
+            ));
         }
         if let Some(cmd) = &app.post_install_check_cmd {
-            actions.push(format!("post-install health command (three-second timeout): {cmd:?}"));
+            actions.push(format!(
+                "post-install health command (three-second timeout): {cmd:?}"
+            ));
         }
-        if matches!(app.source_kind, SourceKind::Command(_) | SourceKind::Apt(_) | SourceKind::Flatpak(_) | SourceKind::DockerRegistry(_) | SourceKind::External { .. }) || matches!(app.install.kind, InstallType::External(_)) {
+        if matches!(
+            app.source_kind,
+            SourceKind::Command(_)
+                | SourceKind::Apt(_)
+                | SourceKind::Flatpak(_)
+                | SourceKind::DockerRegistry(_)
+                | SourceKind::External { .. }
+        ) || matches!(app.install.kind, InstallType::External(_))
+        {
             actions.push("external operations may change additional state; Updatium cannot roll them back. Inspect the application, package manager or plugin and restore from its own backup if needed".into());
         }
         if let Some(d) = &app.install.desktop {
-            actions.push(format!("write desktop entry '{}' at {}", d.name, self.home.desktop_dir.join(format!("updatium.{}.desktop", app.id)).display()));
+            actions.push(format!(
+                "write desktop entry '{}' at {}",
+                d.name,
+                self.home
+                    .desktop_dir
+                    .join(format!("updatium.{}.desktop", app.id))
+                    .display()
+            ));
         }
     }
 
@@ -764,9 +951,7 @@ impl Engine {
     fn primary_asset(&self, app: &AppFile, target: &Release) -> Result<Option<provider::Asset>> {
         let wants_assets = matches!(
             app.source_kind,
-            SourceKind::GithubReleases(_)
-                | SourceKind::HtmlLinks(_)
-                | SourceKind::External { .. }
+            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. }
         );
         if !wants_assets {
             return Ok(None);
@@ -813,7 +998,9 @@ impl Engine {
         match &app.source_kind {
             SourceKind::SourceBuild(sb) => {
                 // Steps 5-7: no downloadable assets; checkout + gate + build.
-                return self.build_and_install_source(app, sb, target, rep, progress, effects_started).await;
+                return self
+                    .build_and_install_source(app, sb, target, rep, progress, effects_started)
+                    .await;
             }
             SourceKind::Command(c) => {
                 let apply = c.apply_cmd.as_ref().context("missing apply_cmd")?;
@@ -914,12 +1101,16 @@ impl Engine {
             (Some(d), _) => {
                 use sha2::{Digest as _, Sha256};
                 use tokio::io::AsyncReadExt as _;
-                let mut file = tokio::fs::File::open(&download_path).await.context("reading download")?;
+                let mut file = tokio::fs::File::open(&download_path)
+                    .await
+                    .context("reading download")?;
                 let mut hasher = Sha256::new();
                 let mut buffer = [0u8; 64 * 1024];
                 loop {
                     let n = file.read(&mut buffer).await.context("reading download")?;
-                    if n == 0 { break; }
+                    if n == 0 {
+                        break;
+                    }
                     hasher.update(&buffer[..n]);
                 }
                 let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
@@ -968,14 +1159,26 @@ impl Engine {
     /// Clone (first time) or fetch an existing checkout, then detach onto the
     /// target tag. Tries the bare version first, then a `v`-prefixed tag.
     /// Fetch/update a configured checkout or the managed source root, then detach onto the target tag.
-    async fn checkout_source(&self, repo_url: &str, id: &str, version: &str, source_dir: Option<&str>, proxy: Option<&str>) -> Result<PathBuf> {
+    async fn checkout_source(
+        &self,
+        repo_url: &str,
+        id: &str,
+        version: &str,
+        source_dir: Option<&str>,
+        proxy: Option<&str>,
+    ) -> Result<PathBuf> {
         let dir = source_dir
             .map(crate::config::expand_tilde)
             .unwrap_or_else(|| self.home.src().join(id));
         let timeout = std::time::Duration::from_secs(300);
         if dir.join(".git").exists() {
             let out = exec::run_proxy(
-                &["git".into(), "fetch".into(), "--tags".into(), "--force".into()],
+                &[
+                    "git".into(),
+                    "fetch".into(),
+                    "--tags".into(),
+                    "--force".into(),
+                ],
                 Some(&dir),
                 timeout,
                 true,
@@ -985,7 +1188,10 @@ impl Engine {
             anyhow::ensure!(out.status, "git fetch failed:\n{}", out.stderr_tail);
         } else {
             if dir.exists() {
-                bail!("configured source_dir exists but is not a git checkout: {}", dir.display());
+                bail!(
+                    "configured source_dir exists but is not a git checkout: {}",
+                    dir.display()
+                );
             }
             if let Some(parent) = dir.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -1035,7 +1241,13 @@ impl Engine {
         // Step 5: checkout + integrity gate.
         progress(UpdateProgress::Stage("Fetching and checking out source"));
         let checkout = self
-            .checkout_source(&sb.repo_url, &app.id, &target.version, sb.source_dir.as_deref(), self.app_proxy(app))
+            .checkout_source(
+                &sb.repo_url,
+                &app.id,
+                &target.version,
+                sb.source_dir.as_deref(),
+                self.app_proxy(app),
+            )
             .await?;
         rep.actions.push(format!("checked out {}", target.version));
         progress(UpdateProgress::Stage("Checking build scripts"));
@@ -1086,11 +1298,18 @@ impl Engine {
         progress(UpdateProgress::Stage("Building"));
         let timeout = std::time::Duration::from_secs(sb.build.timeout_secs);
         for (i, step) in sb.build.steps.iter().enumerate() {
-            let out = exec::run_env_proxy(step, Some(&checkout), timeout, &sb.build.env, true, self.app_proxy(app))
-                .await
-                .with_context(|| {
-                    format!("build step {} ({}) failed to start", i + 1, step.join(" "))
-                })?;
+            let out = exec::run_env_proxy(
+                step,
+                Some(&checkout),
+                timeout,
+                &sb.build.env,
+                true,
+                self.app_proxy(app),
+            )
+            .await
+            .with_context(|| {
+                format!("build step {} ({}) failed to start", i + 1, step.join(" "))
+            })?;
             anyhow::ensure!(
                 out.status,
                 "build step {} ({}) failed:\n{}",
@@ -1114,9 +1333,22 @@ impl Engine {
             vars.insert("install_dir", staging_text.as_str());
             for (i, step) in sb.build.install_steps.iter().enumerate() {
                 let command = exec::substitute(step, &vars)?;
-                let out = exec::run_env_proxy(&command, Some(&checkout), timeout, &sb.build.env, true, self.app_proxy(app))
-                    .await
-                    .with_context(|| format!("install step {} ({}) failed to start", i + 1, command.join(" ")))?;
+                let out = exec::run_env_proxy(
+                    &command,
+                    Some(&checkout),
+                    timeout,
+                    &sb.build.env,
+                    true,
+                    self.app_proxy(app),
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "install step {} ({}) failed to start",
+                        i + 1,
+                        command.join(" ")
+                    )
+                })?;
                 anyhow::ensure!(
                     out.status,
                     "install step {} ({}) failed:\n{}",
@@ -1146,23 +1378,49 @@ impl Engine {
             on_extracted: None,
         };
         let outcome = inst.install(&ctx).await?;
-        anyhow::ensure!(outcome.publication.is_some(), "dir installer returned no publication");
+        anyhow::ensure!(
+            outcome.publication.is_some(),
+            "dir installer returned no publication"
+        );
         self.finalize_installer_outcome(app, outcome, rep)
     }
-    fn record_install(&self, app: &AppFile, rep: &mut UpdateReport, target: Option<(&Path, bool)>) -> Result<()> {
+    fn record_install(
+        &self,
+        app: &AppFile,
+        rep: &mut UpdateReport,
+        target: Option<(&Path, bool)>,
+    ) -> Result<()> {
         let version = rep.to.as_deref().context("missing installation target")?;
         rep.installed = true;
         let supported = match &app.source_kind {
             SourceKind::SourceBuild(sb) => sb.install_dir.is_none(),
-            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => matches!(app.install.kind, InstallType::Appimage | InstallType::Archive),
+            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => matches!(
+                app.install.kind,
+                InstallType::Appimage | InstallType::Archive
+            ),
             _ => false,
         };
-        if !supported { self.store.forget_ownership(&app.id)?; }
-        let target = target.map(|(path, is_dir)| -> Result<_> {
-            let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
-            Ok((path, is_dir))
-        }).transpose()?;
-        self.store.record_install(&app.id, version, target.as_ref().map(|(path, is_dir)| (path.as_path(), *is_dir)))
+        if !supported {
+            self.store.forget_ownership(&app.id)?;
+        }
+        let target = target
+            .map(|(path, is_dir)| -> Result<_> {
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
+                Ok((path, is_dir))
+            })
+            .transpose()?;
+        self.store
+            .record_install(
+                &app.id,
+                version,
+                target
+                    .as_ref()
+                    .map(|(path, is_dir)| (path.as_path(), *is_dir)),
+            )
             .context("recording installed version")?;
         rep.recorded = true;
         rep.actions.push(format!("set installed = {version}"));
@@ -1170,48 +1428,89 @@ impl Engine {
     }
 
     fn integration_failure(&self, app: &str, rep: &mut UpdateReport, detail: String) {
-        let _ = self.store.event("integration_failed", Some(app), Some(&detail));
+        let _ = self
+            .store
+            .event("integration_failed", Some(app), Some(&detail));
         rep.integration_failures.push(detail);
     }
 
     fn desktop_integration(&self, app: &AppFile, exec_hint: Option<&Path>, rep: &mut UpdateReport) {
-        let Some(d) = &app.install.desktop else { return; };
+        let Some(d) = &app.install.desktop else {
+            return;
+        };
         let Some(exec) = exec_hint else {
-            self.integration_failure(&app.id, rep, "desktop requested but installer returned no exec path".into());
+            self.integration_failure(
+                &app.id,
+                rep,
+                "desktop requested but installer returned no exec path".into(),
+            );
             return;
         };
         let icon = d.icon.as_deref().map(crate::config::expand_tilde);
-        let path = self.home.desktop_dir.join(format!("updatium.{}.desktop", app.id));
+        let path = self
+            .home
+            .desktop_dir
+            .join(format!("updatium.{}.desktop", app.id));
         if path.symlink_metadata().is_ok() {
             let owned = self.desktop_is_owned(&app.id, &path).unwrap_or(false);
             if !owned {
-                self.integration_failure(&app.id, rep, format!("desktop entry {} exists without matching ownership proof; left untouched", path.display()));
+                self.integration_failure(
+                    &app.id,
+                    rep,
+                    format!(
+                        "desktop entry {} exists without matching ownership proof; left untouched",
+                        path.display()
+                    ),
+                );
                 return;
             }
         }
-        match desktop_entry_write(&self.home.desktop_dir, &app.id, &d.name, exec, icon.as_deref(), &d.categories, d.terminal) {
+        match desktop_entry_write(
+            &self.home.desktop_dir,
+            &app.id,
+            &d.name,
+            exec,
+            icon.as_deref(),
+            &d.categories,
+            d.terminal,
+        ) {
             Ok(path) => {
                 let result = (|| -> Result<()> {
                     let mut entries = self.ownership_entries(&app.id)?;
                     ownership::capture(&mut entries, &path, false)?;
                     self.save_ownership(&app.id, &entries)
                 })();
-                if let Err(error) = result { self.integration_failure(&app.id, rep, format!("recording desktop ownership: {error:#}")); }
+                if let Err(error) = result {
+                    self.integration_failure(
+                        &app.id,
+                        rep,
+                        format!("recording desktop ownership: {error:#}"),
+                    );
+                }
                 rep.actions.push(format!("desktop entry '{}'", d.name));
             }
-            Err(error) => self.integration_failure(&app.id, rep, format!("desktop entry: {error:#}")),
+            Err(error) => {
+                self.integration_failure(&app.id, rep, format!("desktop entry: {error:#}"))
+            }
         }
     }
 
     /// Record a completed installer operation before optional integrations.
-    fn finalize_installer_outcome(&self, app: &AppFile, outcome: InstallOutcome, rep: &mut UpdateReport) -> Result<()> {
+    fn finalize_installer_outcome(
+        &self,
+        app: &AppFile,
+        outcome: InstallOutcome,
+        rep: &mut UpdateReport,
+    ) -> Result<()> {
         rep.actions.extend(outcome.actions);
         // The installer has already published files; bookkeeping failures below
         // must not report that installation never happened.
         rep.installed = true;
         let current = self.home.install_current(&app.id);
         let exec_hint = match &outcome.publication {
-            Some(pubn) => Some(current.join(pubn.published.first().map(String::as_str).unwrap_or(""))),
+            Some(pubn) => {
+                Some(current.join(pubn.published.first().map(String::as_str).unwrap_or("")))
+            }
             None => outcome.exec_hint,
         };
         let target = if outcome.publication.is_some() {
@@ -1223,33 +1522,63 @@ impl Engine {
         };
         let mut owned = self.ownership_entries(&app.id)?;
         if let Some(pubn) = &outcome.publication {
-            for rel in &pubn.published { ownership::capture(&mut owned, &current.join(rel), true)?; }
+            for rel in &pubn.published {
+                ownership::capture(&mut owned, &current.join(rel), true)?;
+            }
         } else if matches!(app.install.kind, InstallType::Appimage) {
-            if let Some(path) = exec_hint.as_deref() { ownership::capture(&mut owned, path, true)?; }
+            if let Some(path) = exec_hint.as_deref() {
+                ownership::capture(&mut owned, path, true)?;
+            }
         }
-        self.save_ownership(&app.id, &owned).context("recording installation ownership")?;
+        self.save_ownership(&app.id, &owned)
+            .context("recording installation ownership")?;
         self.record_install(app, rep, target)?;
         if let Some(pubn) = outcome.publication {
             if !app.install.link_bins.is_empty() {
                 let mut allowed = Vec::new();
                 for name in &app.install.link_bins {
                     let path = self.home.local_bin.join(name);
-                    let absolute = if path.is_absolute() { path.clone() } else { std::env::current_dir()?.join(&path) };
-                    if path.symlink_metadata().is_err() || owned.iter().any(|entry| entry.path == absolute && ownership::matches(entry).unwrap_or(false)) {
+                    let absolute = if path.is_absolute() {
+                        path.clone()
+                    } else {
+                        std::env::current_dir()?.join(&path)
+                    };
+                    if path.symlink_metadata().is_err()
+                        || owned.iter().any(|entry| {
+                            entry.path == absolute && ownership::matches(entry).unwrap_or(false)
+                        })
+                    {
                         allowed.push(name.clone());
                     } else {
                         self.integration_failure(&app.id, rep, format!("binary link {} is foreign or modified without matching ownership proof; left untouched", path.display()));
                     }
                 }
-                match installer::link_bins(pubn, &current, &app.id,
-                    &self.home.installs(), &allowed, &self.home.local_bin) {
+                match installer::link_bins(
+                    pubn,
+                    &current,
+                    &app.id,
+                    &self.home.installs(),
+                    &allowed,
+                    &self.home.local_bin,
+                ) {
                     Ok(pubn) => {
-                        for link in &pubn.linked { ownership::capture(&mut owned, link, false)?; }
-                        self.save_ownership(&app.id, &owned).context("recording link ownership")?;
-                        for link in &pubn.linked { rep.actions.push(format!("linked {}", link.display())); }
-                        for conflict in pubn.conflicts { self.integration_failure(&app.id, rep, conflict); }
+                        for link in &pubn.linked {
+                            ownership::capture(&mut owned, link, false)?;
+                        }
+                        self.save_ownership(&app.id, &owned)
+                            .context("recording link ownership")?;
+                        for link in &pubn.linked {
+                            rep.actions.push(format!("linked {}", link.display()));
+                        }
+                        for conflict in pubn.conflicts {
+                            self.integration_failure(&app.id, rep, conflict);
+                        }
                     }
-                    Err(error) => self.integration_failure(&app.id, rep, format!("linking binaries: {error:#}")),
+                    Err(error) => self.integration_failure(
+                        &app.id,
+                        rep,
+                        format!("linking binaries: {error:#}"),
+                    ),
                 }
             }
         }
@@ -1305,15 +1634,17 @@ impl Engine {
         target: &Release,
         rep: &mut UpdateReport,
     ) -> Result<()> {
-        let apply = cfg.apply_cmd.as_ref().context("missing Flatpak apply_cmd")?;
+        let apply = cfg
+            .apply_cmd
+            .as_ref()
+            .context("missing Flatpak apply_cmd")?;
         let vars: BTreeMap<&str, &str> = BTreeMap::from([
             ("app_id", cfg.app_id.as_str()),
             ("remote", cfg.remote.as_str()),
             ("version", target.version.as_str()),
         ]);
         let argv = exec::substitute(apply, &vars)?;
-        let detail =
-            serde_json::json!({"app_id": cfg.app_id, "remote": cfg.remote, "version": target.version});
+        let detail = serde_json::json!({"app_id": cfg.app_id, "remote": cfg.remote, "version": target.version});
         self.run_apply_cmd(app, &argv, &detail, rep).await
     }
 
@@ -1346,7 +1677,14 @@ impl Engine {
 
         if let Some(rd) = &cfg.redeploy_cmd {
             let rd_argv = exec::substitute(rd, &vars)?;
-            let out = exec::run_proxy(&rd_argv, None, std::time::Duration::from_secs(600), true, self.app_proxy(app)).await?;
+            let out = exec::run_proxy(
+                &rd_argv,
+                None,
+                std::time::Duration::from_secs(600),
+                true,
+                self.app_proxy(app),
+            )
+            .await?;
             anyhow::ensure!(out.status, "redeploy_cmd failed:\n{}", out.stderr_tail);
             rep.actions
                 .push(format!("redeployed via {}", rd_argv.join(" ")));
@@ -1368,43 +1706,96 @@ impl Engine {
     pub async fn installed_info(&self, app: &AppFile) -> InstalledInfo {
         if let Some(argv) = &app.installed_version_cmd {
             let result = exec::run_probe(argv).await.and_then(|output| {
-                output.lines().map(str::trim).find(|line| !line.is_empty())
+                output
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
                     .map(str::to_owned)
                     .ok_or_else(|| anyhow::anyhow!("probe returned no nonempty stdout line"))
             });
             return match result {
-                Ok(version) => InstalledInfo { version: Some(version), source: InstalledSource::Observed, diagnostic: None },
-                Err(error) => InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: Some(format!("installed-version probe failed: {error:#}; installed state is unknown")) },
+                Ok(version) => InstalledInfo {
+                    version: Some(version),
+                    source: InstalledSource::Observed,
+                    diagnostic: None,
+                },
+                Err(error) => InstalledInfo {
+                    version: None,
+                    source: InstalledSource::Unknown,
+                    diagnostic: Some(format!(
+                        "installed-version probe failed: {error:#}; installed state is unknown"
+                    )),
+                },
             };
         }
         let recorded = match self.store.state(&app.id) {
             Ok(state) => state.and_then(|s| s.installed_version),
-            Err(_) => return InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: None },
+            Err(_) => {
+                return InstalledInfo {
+                    version: None,
+                    source: InstalledSource::Unknown,
+                    diagnostic: None,
+                };
+            }
         };
         if let Some(version) = recorded {
             let target = match self.store.install_target(&app.id) {
                 Ok(target) => target.or_else(|| self.legacy_install_target(app)),
-                Err(_) => return InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: None },
+                Err(_) => {
+                    return InstalledInfo {
+                        version: None,
+                        source: InstalledSource::Unknown,
+                        diagnostic: None,
+                    };
+                }
             };
             if let Some((path, is_dir)) = target {
-                if !(if is_dir { path.is_dir() } else { path.is_file() }) {
-                    return InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: None };
+                if !(if is_dir {
+                    path.is_dir()
+                } else {
+                    path.is_file()
+                }) {
+                    return InstalledInfo {
+                        version: None,
+                        source: InstalledSource::Unknown,
+                        diagnostic: None,
+                    };
                 }
             }
-            return InstalledInfo { version: Some(version), source: InstalledSource::Recorded, diagnostic: None };
+            return InstalledInfo {
+                version: Some(version),
+                source: InstalledSource::Recorded,
+                diagnostic: None,
+            };
         }
         match self.detect_source_build_version(app) {
-            Some(version) => InstalledInfo { version: Some(version), source: InstalledSource::Inferred, diagnostic: None },
-            None => InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: None },
+            Some(version) => InstalledInfo {
+                version: Some(version),
+                source: InstalledSource::Inferred,
+                diagnostic: None,
+            },
+            None => InstalledInfo {
+                version: None,
+                source: InstalledSource::Unknown,
+                diagnostic: None,
+            },
         }
     }
     fn legacy_install_target(&self, app: &AppFile) -> Option<(PathBuf, bool)> {
         if let SourceKind::SourceBuild(sb) = &app.source_kind {
-            return Some((sb.install_dir.as_deref().map(crate::config::expand_tilde)
-                .unwrap_or_else(|| self.home.install_current(&app.id)), true));
+            return Some((
+                sb.install_dir
+                    .as_deref()
+                    .map(crate::config::expand_tilde)
+                    .unwrap_or_else(|| self.home.install_current(&app.id)),
+                true,
+            ));
         }
-        if matches!(app.source_kind, SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. })
-            && matches!(app.install.kind, InstallType::Archive | InstallType::Dir) {
+        if matches!(
+            app.source_kind,
+            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. }
+        ) && matches!(app.install.kind, InstallType::Archive | InstallType::Dir)
+        {
             return Some((self.home.install_current(&app.id), true));
         }
         None
@@ -1485,7 +1876,9 @@ impl Engine {
                 ensure_same_version_class(&app.source_kind, first, version)?;
             }
         }
-        Ok(versions.into_iter().max_by(|a, b| compare_app_versions(&app.source_kind, a, b)))
+        Ok(versions
+            .into_iter()
+            .max_by(|a, b| compare_app_versions(&app.source_kind, a, b)))
     }
 
     /// A durable marker remains until the update finishes or is explicitly retried.
@@ -1507,11 +1900,21 @@ impl Engine {
                 None => {
                     let version = self.store.state(&a.id)?.and_then(|s| s.installed_version);
                     let target = self.store.install_target(&a.id)?;
-                    let exists = target.as_ref().is_none_or(|(p, is_dir)| if *is_dir { p.is_dir() } else { p.is_file() });
+                    let exists = target
+                        .as_ref()
+                        .is_none_or(|(p, is_dir)| if *is_dir { p.is_dir() } else { p.is_file() });
                     if exists && version.is_some() {
-                        InstalledInfo { version, source: InstalledSource::Recorded, diagnostic: None }
+                        InstalledInfo {
+                            version,
+                            source: InstalledSource::Recorded,
+                            diagnostic: None,
+                        }
                     } else {
-                        InstalledInfo { version: None, source: InstalledSource::Unknown, diagnostic: None }
+                        InstalledInfo {
+                            version: None,
+                            source: InstalledSource::Unknown,
+                            diagnostic: None,
+                        }
                     }
                 }
             };
@@ -1534,31 +1937,44 @@ impl Engine {
         &self.home
     }
     fn ownership_entries(&self, id: &str) -> Result<Vec<ownership::Entry>> {
-        self.store.ownership_manifest(id)?.map(|s| serde_json::from_str(&s).context("invalid ownership manifest"))
+        self.store
+            .ownership_manifest(id)?
+            .map(|s| serde_json::from_str(&s).context("invalid ownership manifest"))
             .unwrap_or_else(|| Ok(Vec::new()))
     }
 
     fn save_ownership(&self, id: &str, entries: &[ownership::Entry]) -> Result<()> {
-        self.store.set_ownership_manifest(id, &serde_json::to_string(entries)?)
+        self.store
+            .set_ownership_manifest(id, &serde_json::to_string(entries)?)
     }
 
     pub(crate) fn desktop_is_owned(&self, id: &str, path: &Path) -> Result<bool> {
-        let path = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir()?.join(path) };
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
         for entry in self.ownership_entries(id)? {
-            if entry.path == path && ownership::matches(&entry)? { return Ok(true); }
+            if entry.path == path && ownership::matches(&entry)? {
+                return Ok(true);
+            }
         }
         Ok(false)
     }
 
     pub(crate) fn record_desktop_ownership(&self, app: &AppFile, path: &Path) -> Result<()> {
-        self.store.sync_apps(&[(app.id.as_str(), app.provider.as_str(), app.enabled)])?;
+        self.store
+            .sync_apps(&[(app.id.as_str(), app.provider.as_str(), app.enabled)])?;
         let mut entries = self.ownership_entries(&app.id)?;
         ownership::capture(&mut entries, path, false)?;
         self.save_ownership(&app.id, &entries)
     }
 
     fn removal_preview(&self, id: &str, uninstall: bool) -> Result<RemovalPreview> {
-        let app = self.load_apps()?.into_iter().find(|app| app.id == id)
+        let app = self
+            .load_apps()?
+            .into_iter()
+            .find(|app| app.id == id)
             .with_context(|| format!("unknown app '{id}'"))?;
         if let Some(version) = self.store.pending_update(id)? {
             bail!("update to {version} is pending or interrupted; resolve it before removal");
@@ -1573,37 +1989,75 @@ impl Engine {
             for entry in std::fs::read_dir(&dir)? {
                 let path = entry?.path();
                 if path.file_stem().and_then(|s| s.to_str()) == Some(id)
-                    && path.extension().and_then(|s| s.to_str()).is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json")) {
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json"))
+                {
                     preview.removable.push(path.display().to_string());
                 }
             }
-            anyhow::ensure!(preview.removable.len() == 1, "expected exactly one configuration file for '{id}'");
-            preview.preserved.push("Installation, recorded state, ownership evidence, and history".into());
+            anyhow::ensure!(
+                preview.removable.len() == 1,
+                "expected exactly one configuration file for '{id}'"
+            );
+            preview
+                .preserved
+                .push("Installation, recorded state, ownership evidence, and history".into());
         } else {
-            preview.preserved.push("Configuration, history, application data, retained snapshots and caches".into());
+            preview.preserved.push(
+                "Configuration, history, application data, retained snapshots and caches".into(),
+            );
             preview.limitations.push("Only individually recorded, unchanged files and links are removed; legacy, adopted, external and modified files are preserved.".into());
             preview.limitations.push("Empty parent directories of removed managed files may also be removed; unowned directories are preserved.".into());
             let entries = self.ownership_entries(id)?;
             let mut paths = std::collections::BTreeMap::<PathBuf, bool>::new();
             for entry in &entries {
                 let matches = ownership::matches(entry)?;
-                paths.entry(entry.path.clone()).and_modify(|v| *v |= matches).or_insert(matches);
+                paths
+                    .entry(entry.path.clone())
+                    .and_modify(|v| *v |= matches)
+                    .or_insert(matches);
             }
             for (path, matches) in paths {
-                if matches { preview.removable.push(path.display().to_string()); }
-                else if path.symlink_metadata().is_ok() { preview.preserved.push(format!("modified or unverified: {}", path.display())); }
+                if matches {
+                    preview.removable.push(path.display().to_string());
+                } else if path.symlink_metadata().is_ok() {
+                    preview
+                        .preserved
+                        .push(format!("modified or unverified: {}", path.display()));
+                }
             }
-            if entries.is_empty() { preview.preserved.push("Installation has no ownership manifest; installed state is retained".into()); }
+            if entries.is_empty() {
+                preview.preserved.push(
+                    "Installation has no ownership manifest; installed state is retained".into(),
+                );
+            }
             if let Some((root, true)) = self.store.install_target(id)? {
-                if root.symlink_metadata().is_ok_and(|m| m.file_type().is_dir()) {
-                    for item in walkdir::WalkDir::new(&root).follow_links(false).min_depth(1) {
-                        let item = item.with_context(|| format!("inspecting {}", root.display()))?;
+                if root
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_dir())
+                {
+                    for item in walkdir::WalkDir::new(&root)
+                        .follow_links(false)
+                        .min_depth(1)
+                    {
+                        let item =
+                            item.with_context(|| format!("inspecting {}", root.display()))?;
                         let owned = if item.file_type().is_dir() {
-                            entries.iter().any(|entry| entry.installation && entry.path.starts_with(item.path()))
+                            entries.iter().any(|entry| {
+                                entry.installation && entry.path.starts_with(item.path())
+                            })
                         } else {
-                            entries.iter().any(|entry| entry.installation && entry.path == item.path())
+                            entries
+                                .iter()
+                                .any(|entry| entry.installation && entry.path == item.path())
                         };
-                        if !owned { preview.preserved.push(format!("unowned: {}", item.path().display())); }
+                        if !owned {
+                            preview
+                                .preserved
+                                .push(format!("unowned: {}", item.path().display()));
+                        }
                     }
                 }
             }
@@ -1628,13 +2082,21 @@ impl Engine {
     pub fn apply_untrack(&self, id: &str, confirmed: &RemovalPreview) -> Result<RemovalPreview> {
         let _lock = self.lock_app(id)?;
         let preview = self.removal_preview(id, false)?;
-        anyhow::ensure!(&preview == confirmed, "removal scope changed; preview and confirm again");
+        anyhow::ensure!(
+            &preview == confirmed,
+            "removal scope changed; preview and confirm again"
+        );
         let path = std::fs::read_dir(self.home.apps_d())?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?
             .into_iter()
-            .find(|path| path.file_stem().and_then(|s| s.to_str()) == Some(id)
-                && path.extension().and_then(|s| s.to_str()).is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json")))
+            .find(|path| {
+                path.file_stem().and_then(|s| s.to_str()) == Some(id)
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json"))
+            })
             .context("configuration disappeared before untracking")?;
         std::fs::remove_file(path)?;
         Ok(preview)
@@ -1648,47 +2110,75 @@ impl Engine {
     pub fn apply_uninstall(&self, id: &str, confirmed: &RemovalPreview) -> Result<RemovalPreview> {
         let _lock = self.lock_app(id)?;
         let preview = self.removal_preview(id, true)?;
-        anyhow::ensure!(&preview == confirmed, "removal scope changed; preview and confirm again");
+        anyhow::ensure!(
+            &preview == confirmed,
+            "removal scope changed; preview and confirm again"
+        );
         let entries = self.ownership_entries(id)?;
         let mut paths = std::collections::BTreeSet::new();
         for entry in &entries {
-            if ownership::matches(entry)? { paths.insert(entry.path.clone()); }
+            if ownership::matches(entry)? {
+                paths.insert(entry.path.clone());
+            }
         }
-        for path in &paths { std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?; }
+        for path in &paths {
+            std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        }
         let installation: Vec<_> = entries.iter().filter(|e| e.installation).collect();
-        let mut clear = !installation.is_empty() && preview.preserved.len() == 1
-            && installation.iter().all(|e| e.path.symlink_metadata().is_err());
+        let mut clear = !installation.is_empty()
+            && preview.preserved.len() == 1
+            && installation
+                .iter()
+                .all(|e| e.path.symlink_metadata().is_err());
         if let Some((root, true)) = self.store.install_target(id)? {
             let current = self.home.install_current(id);
-            let current = if current.is_absolute() { current } else { std::env::current_dir()?.join(current) };
+            let current = if current.is_absolute() {
+                current
+            } else {
+                std::env::current_dir()?.join(current)
+            };
             if root == current {
                 let mut parents = std::collections::BTreeSet::new();
                 for entry in &installation {
                     let mut parent = entry.path.parent();
                     while let Some(path) = parent {
-                        if !path.starts_with(&root) { break; }
+                        if !path.starts_with(&root) {
+                            break;
+                        }
                         parents.insert(path.to_path_buf());
-                        if path == root { break; }
+                        if path == root {
+                            break;
+                        }
                         parent = path.parent();
                     }
                 }
                 let mut parents: Vec<_> = parents.into_iter().collect();
                 parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                for path in parents { let _ = std::fs::remove_dir(path); }
-                clear &= root.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                for path in parents {
+                    let _ = std::fs::remove_dir(path);
+                }
+                clear &= root
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             } else {
                 clear = false;
             }
         }
-        if clear { self.store.clear_installed(id)?; }
+        if clear {
+            self.store.clear_installed(id)?;
+        }
         Ok(preview)
     }
 
     pub(crate) fn lock_app(&self, id: &str) -> Result<std::fs::File> {
         let locks = self.home.state_dir.join("update-locks");
         std::fs::create_dir_all(&locks)?;
-        let lock = std::fs::OpenOptions::new().create(true).write(true).open(locks.join(app_key(id)))?;
-        lock.try_lock().with_context(|| format!("another update or approval of '{id}' is running"))?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(locks.join(app_key(id)))?;
+        lock.try_lock()
+            .with_context(|| format!("another update or approval of '{id}' is running"))?;
         Ok(lock)
     }
 

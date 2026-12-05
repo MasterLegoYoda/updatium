@@ -1,12 +1,12 @@
 //! Provider abstraction: pluggable sources of release/version information.
 
+pub mod apt;
 pub mod command;
 pub mod docker_registry;
+pub mod flatpak;
 pub mod github_releases;
 pub mod html_links;
 pub mod source_build;
-pub mod apt;
-pub mod flatpak;
 
 use crate::config::{AppSource, GlobalConfig};
 use anyhow::{Context as _, Result, bail};
@@ -168,7 +168,12 @@ struct PluginDescribe {
 
 impl ExternalProvider {
     /// Run one plugin invocation and return its stdout (Err on nonzero exit or timeout).
-    async fn invoke(&self, subcommand: &str, stdin_json: Option<&str>, proxy: Option<&str>) -> Result<String> {
+    async fn invoke(
+        &self,
+        subcommand: &str,
+        stdin_json: Option<&str>,
+        proxy: Option<&str>,
+    ) -> Result<String> {
         let argv = vec![
             self.path.to_string_lossy().into_owned(),
             subcommand.to_string(),
@@ -237,7 +242,9 @@ impl ExternalProvider {
             crate::config::SourceKind::External { raw, .. } => raw,
             _ => bail!("provider mismatch: external got another app kind"),
         };
-        let stdout = self.invoke("check", Some(&raw.to_string()), app.proxy.as_deref()).await?;
+        let stdout = self
+            .invoke("check", Some(&raw.to_string()), app.proxy.as_deref())
+            .await?;
         let parsed: PluginCheckOut = serde_json::from_str(stdout.trim())
             .with_context(|| format!("external provider {}: bad check JSON", self.basename))?;
         Ok(parsed.releases)
