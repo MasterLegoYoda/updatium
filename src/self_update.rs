@@ -18,7 +18,7 @@
 //!   durability and cross-version database compatibility are not guaranteed.
 
 use crate::build_info;
-use crate::config::{GlobalConfig, HomePaths};
+use crate::config::{GlobalConfig, HomePaths, SelfUpdateCfg, SelfUpdateSource};
 use crate::exec;
 use crate::store::Store;
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +30,8 @@ use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod binary;
 
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_OPERATION_TIMEOUT: Duration = Duration::from_secs(600);
@@ -58,6 +60,11 @@ pub struct Options {
     /// Write the selected revision and destination to stderr before building.
     /// The CLI enables this for one-shot `--yes` invocations.
     pub announce: bool,
+    /// Payload source override; otherwise `[self_update].source`.
+    pub source: Option<SelfUpdateSource>,
+    /// Allow a release whose revision is older than or incomparable with the
+    /// running build. Binary mode refuses these by default.
+    pub allow_downgrade: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -66,6 +73,7 @@ pub enum Status {
     UpToDate,
     UpdateAvailable,
     UnknownCurrent,
+    Blocked,
     Applied,
 }
 
@@ -75,7 +83,31 @@ impl Status {
             Status::UpToDate => "up to date",
             Status::UpdateAvailable => "update available",
             Status::UnknownCurrent => "current build identity unknown",
+            Status::Blocked => "blocked: release is not provably newer",
             Status::Applied => "applied",
+        }
+    }
+}
+
+/// Relationship between the running revision and the candidate revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionRelation {
+    Same,
+    Ahead,
+    Behind,
+    Diverged,
+    Unknown,
+}
+
+impl RevisionRelation {
+    pub fn label(self) -> &'static str {
+        match self {
+            RevisionRelation::Same => "same revision",
+            RevisionRelation::Ahead => "candidate is newer",
+            RevisionRelation::Behind => "candidate is older",
+            RevisionRelation::Diverged => "revisions diverged",
+            RevisionRelation::Unknown => "relation unknown",
         }
     }
 }
@@ -94,42 +126,43 @@ pub struct ExecutableReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub status: Status,
+    pub mode: SelfUpdateSource,
     pub source: String,
     pub requested_ref: String,
     pub resolved_revision: String,
+    pub release_tag: Option<String>,
+    pub release_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_sha256: Option<String>,
+    pub revision_relation: Option<RevisionRelation>,
     pub current_version: String,
     pub current_revision: Option<String>,
     pub current_dirty: bool,
     pub previous_executable_sha256: Option<String>,
     pub executable: ExecutableReport,
     pub candidate_version: Option<String>,
+    pub candidate_revision: Option<String>,
     pub candidate_sha256: Option<String>,
     pub actions: Vec<String>,
     pub warnings: Vec<String>,
     pub failed: Option<String>,
 }
 
-/// Resolve, preview, and optionally apply a source self-update.
+/// Resolve, preview, and optionally apply a self-update.
 pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Report> {
     let home = HomePaths::resolve(home_override)?;
     let config_path = home.config_file();
     let global = GlobalConfig::load(&config_path)
         .with_context(|| format!("loading {}", config_path.display()))?;
     let settings = &global.self_update;
+    let requested = options.source.unwrap_or(settings.source);
+    if requested == SelfUpdateSource::Binary && options.git_ref.is_some() {
+        bail!("--ref applies only to --source git");
+    }
     let repo = options
         .repo_url
         .clone()
         .unwrap_or_else(|| settings.repo_url.clone());
-    let requested_ref = options
-        .git_ref
-        .clone()
-        .unwrap_or_else(|| settings.git_ref.clone());
-    validate_source(&repo)?;
-    validate_ref(&requested_ref)?;
-
-    let resolved = resolve_ref(&repo, &requested_ref)
-        .await
-        .map_err(|error| anyhow!(sanitize_error(&format!("{error:#}"), &repo)))?;
     let (current_version, current_revision, current_dirty) = current_identity(options);
     let running = std::env::current_exe().context("locating the running executable")?;
     let running = canonical_existing(&running)?;
@@ -139,26 +172,151 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
     };
     let executable = executable_report(&target, &running)?;
     let current_hash = sha256_file(&target).ok();
-    let status = current_status(
-        current_revision.as_deref(),
-        current_dirty,
-        &resolved.revision,
-    );
+    let mut warnings = Vec::new();
+
+    let mode;
+    let plan = if requested == SelfUpdateSource::Git
+        || (requested == SelfUpdateSource::Auto && options.git_ref.is_some())
+    {
+        if requested == SelfUpdateSource::Auto {
+            warnings.push("explicit --ref selects source mode".into());
+        }
+        mode = SelfUpdateSource::Git;
+        let requested_ref = options
+            .git_ref
+            .clone()
+            .unwrap_or_else(|| settings.git_ref.clone());
+        Plan::Git(git_plan(&repo, &requested_ref).await?)
+    } else {
+        match binary_plan(settings, &global, options).await {
+            Ok(Some(plan)) => {
+                mode = SelfUpdateSource::Binary;
+                Plan::Binary(Box::new(plan))
+            }
+            Ok(None) => {
+                if requested == SelfUpdateSource::Binary {
+                    bail!(
+                        "no eligible GitHub release asset was found; check self_update.github_repo/api_base or use --source git"
+                    );
+                }
+                mode = SelfUpdateSource::Git;
+                warnings.push(
+                    "no eligible GitHub release asset was found; falling back to a source build"
+                        .into(),
+                );
+                let requested_ref = options
+                    .git_ref
+                    .clone()
+                    .unwrap_or_else(|| settings.git_ref.clone());
+                Plan::Git(git_plan(&repo, &requested_ref).await?)
+            }
+            Err(error) => {
+                if requested == SelfUpdateSource::Binary {
+                    return Err(error).context("selecting a prebuilt GitHub release");
+                }
+                mode = SelfUpdateSource::Git;
+                warnings.push(format!(
+                    "prebuilt release unavailable: {error:#}; falling back to a source build"
+                ));
+                let requested_ref = options
+                    .git_ref
+                    .clone()
+                    .unwrap_or_else(|| settings.git_ref.clone());
+                Plan::Git(git_plan(&repo, &requested_ref).await?)
+            }
+        }
+    };
+
+    let mut revision_relation = None;
+    let (
+        source,
+        requested_ref,
+        resolved_revision,
+        release_tag,
+        release_url,
+        asset_name,
+        asset_sha256,
+        status,
+    ) = match &plan {
+        Plan::Git(plan) => (
+            display_source(&plan.repo),
+            plan.requested_ref.clone(),
+            plan.resolved.revision.clone(),
+            None,
+            None,
+            None,
+            None,
+            current_status(
+                current_revision.as_deref(),
+                current_dirty,
+                &plan.resolved.revision,
+            ),
+        ),
+        Plan::Binary(plan) => {
+            let release = &plan.release;
+            let relation = match (current_revision.as_deref(), release.revision.as_deref()) {
+                (Some(current), Some(candidate)) => {
+                    match binary::revision_relation(&plan.github, current, candidate).await {
+                        Ok(relation) => Some(relation),
+                        Err(error) => {
+                            warnings.push(format!(
+                                "could not compare running and release revisions: {error:#}"
+                            ));
+                            Some(RevisionRelation::Unknown)
+                        }
+                    }
+                }
+                _ => None,
+            };
+            revision_relation = relation;
+            let status = binary_status(
+                relation,
+                current_revision.as_deref(),
+                release.revision.as_deref(),
+                current_dirty,
+                options.allow_downgrade,
+                &mut warnings,
+            );
+            let source = release.release_url.clone().unwrap_or_else(|| {
+                format!(
+                    "github:{}/{}@{}",
+                    plan.github.owner, plan.github.repo, release.tag
+                )
+            });
+            (
+                source,
+                release.tag.clone(),
+                release.revision.clone().unwrap_or_else(|| "unknown".into()),
+                Some(release.tag.clone()),
+                release.release_url.clone(),
+                Some(release.asset_name.clone()),
+                Some(release.asset_sha256.clone()),
+                status,
+            )
+        }
+    };
 
     let mut report = Report {
         status,
-        source: display_source(&repo),
-        requested_ref: requested_ref.clone(),
-        resolved_revision: resolved.revision.clone(),
+        mode,
+        source,
+        requested_ref,
+        resolved_revision,
+        release_tag,
+        release_url,
+        asset_name,
+        asset_sha256,
+        revision_relation,
         current_version,
         current_revision: current_revision.clone(),
         current_dirty,
         previous_executable_sha256: current_hash,
         executable,
         candidate_version: None,
+        candidate_revision: None,
         candidate_sha256: None,
         actions: Vec::new(),
-        warnings: Vec::new(),
+        warnings,
         failed: None,
     };
 
@@ -172,10 +330,11 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
             display_source(&settings.repo_url)
         ));
     }
-    if options
-        .git_ref
-        .as_deref()
-        .is_some_and(|value| value != settings.git_ref)
+    if mode == SelfUpdateSource::Git
+        && options
+            .git_ref
+            .as_deref()
+            .is_some_and(|value| value != settings.git_ref)
     {
         report.warnings.push(format!(
             "custom revision override; trusted default is {}",
@@ -190,14 +349,15 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
         report.warnings.push(
             "the running executable was built from a dirty source tree; the clean upstream revision is not identical".into(),
         );
-    } else if let Some(current) = &current_revision {
-        if !current.eq_ignore_ascii_case(&resolved.revision) {
-            report.warnings.push(format!(
-                "selected revision {} differs from running revision {}; revisions are not ordered, so confirm the direction before applying",
-                build_info::short_revision(&resolved.revision),
-                build_info::short_revision(current)
-            ));
-        }
+    } else if mode == SelfUpdateSource::Git
+        && let Some(current) = &current_revision
+        && !current.eq_ignore_ascii_case(&report.resolved_revision)
+    {
+        report.warnings.push(format!(
+            "selected revision {} differs from running revision {}; revisions are not ordered, so confirm the direction before applying",
+            build_info::short_revision(&report.resolved_revision),
+            build_info::short_revision(current)
+        ));
     }
     if report.executable.path_mismatch {
         report.warnings.push(
@@ -221,22 +381,38 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
     }
 
     if !options.apply {
-        report.actions.push(if status == Status::UpToDate {
-            "already at the selected revision; no build performed".into()
-        } else {
-            "no changes made; pass --yes to build and replace this executable".into()
+        report.actions.push(match report.status {
+            Status::UpToDate => {
+                "already at the selected revision; no build/download performed".into()
+            }
+            Status::Blocked => {
+                "no changes made; the release is not provably newer than the running build".into()
+            }
+            _ => format!(
+                "no changes made; pass --yes to {} and replace this executable",
+                if report.mode == SelfUpdateSource::Binary {
+                    "download the verified release asset"
+                } else {
+                    "build the selected revision"
+                }
+            ),
         });
         return Ok(report);
     }
-    if status == Status::UpToDate {
+    if report.status == Status::UpToDate {
         report
             .actions
-            .push("already at the selected revision; no build performed".into());
+            .push("already at the selected revision; no build/download performed".into());
         return Ok(report);
     }
-    // Hold the exclusive lock through build, activation, and audit logging so
-    // an immediately started new process cannot overlap the old one's final
-    // state write.
+    if report.status == Status::Blocked && !options.allow_downgrade {
+        report.failed = Some(blocked_message(&report));
+        log_event(&home, "self_update_failed", &report);
+        return Ok(report);
+    }
+    // Hold the exclusive lock through build/download, activation, and audit
+    // logging so an immediately started new process cannot overlap the old
+    // one's final state write.
     let _lock = match crate::lock::try_exclusive(&home) {
         Ok(lock) => lock,
         Err(error) => {
@@ -245,17 +421,7 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
             return Ok(report);
         }
     };
-    let result = apply(
-        &home,
-        &repo,
-        &requested_ref,
-        &resolved,
-        &target,
-        settings.timeout_secs,
-        options,
-        &mut report,
-    )
-    .await;
+    let result = apply(&home, &global, &plan, &target, options, &mut report).await;
     match result {
         Ok(()) => log_event(&home, "self_update_ok", &report),
         Err(error) => {
@@ -267,14 +433,122 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
     Ok(report)
 }
 
+fn binary_status(
+    relation: Option<RevisionRelation>,
+    current: Option<&str>,
+    release: Option<&str>,
+    dirty: bool,
+    allow_downgrade: bool,
+    warnings: &mut Vec<String>,
+) -> Status {
+    if current.is_none() {
+        return Status::UpdateAvailable;
+    }
+    let current = current.unwrap_or("");
+    match relation {
+        Some(RevisionRelation::Same) if !dirty => Status::UpToDate,
+        Some(RevisionRelation::Same) => Status::UnknownCurrent,
+        Some(RevisionRelation::Ahead) => Status::UpdateAvailable,
+        Some(RevisionRelation::Behind) | Some(RevisionRelation::Diverged) => {
+            if allow_downgrade {
+                warnings.push(format!(
+                    "release {} is not newer than running revision {}; installing it because --allow-downgrade was given",
+                    release
+                        .map(build_info::short_revision)
+                        .unwrap_or("unknown"),
+                    build_info::short_revision(current)
+                ));
+                Status::UpdateAvailable
+            } else {
+                warnings.push(format!(
+                    "release {} is not newer than running revision {}; use --source git for a custom source build, or --allow-downgrade only if intentional",
+                    release
+                        .map(build_info::short_revision)
+                        .unwrap_or("unknown"),
+                    build_info::short_revision(current)
+                ));
+                Status::Blocked
+            }
+        }
+        Some(RevisionRelation::Unknown) => {
+            warnings.push(
+                "could not prove that the release is newer than the running build; use --source git for a custom source build, or --allow-downgrade only if intentional"
+                    .into(),
+            );
+            if allow_downgrade {
+                Status::UpdateAvailable
+            } else {
+                Status::Blocked
+            }
+        }
+        None => {
+            warnings.push(
+                "the release does not identify a source revision; apply will verify the candidate build identity"
+                    .into(),
+            );
+            Status::UpdateAvailable
+        }
+    }
+}
+
+fn blocked_message(report: &Report) -> String {
+    format!(
+        "release {} is not provably newer than running revision {}; no files were changed. \
+         Use --source git for a custom source build, or --allow-downgrade only if the downgrade is intentional",
+        report.release_tag.as_deref().unwrap_or("unknown"),
+        report
+            .current_revision
+            .as_deref()
+            .map(build_info::short_revision)
+            .unwrap_or("unknown")
+    )
+}
+
+struct GitPlan {
+    repo: String,
+    requested_ref: String,
+    resolved: Resolved,
+}
+
+struct BinaryPlan {
+    github: binary::GithubContext,
+    release: binary::Release,
+}
+
+enum Plan {
+    Git(GitPlan),
+    Binary(Box<BinaryPlan>),
+}
+
+async fn git_plan(repo: &str, requested_ref: &str) -> Result<GitPlan> {
+    validate_source(repo)?;
+    validate_ref(requested_ref)?;
+    let resolved = resolve_ref(repo, requested_ref)
+        .await
+        .map_err(|error| anyhow!(sanitize_error(&format!("{error:#}"), repo)))?;
+    Ok(GitPlan {
+        repo: repo.to_owned(),
+        requested_ref: requested_ref.to_owned(),
+        resolved,
+    })
+}
+
+async fn binary_plan(
+    settings: &SelfUpdateCfg,
+    global: &GlobalConfig,
+    options: &Options,
+) -> Result<Option<BinaryPlan>> {
+    let github = binary::context(settings, global, options.repo_url.as_deref()).await?;
+    let release = binary::select_release(&github, settings).await?;
+    Ok(release.map(|release| BinaryPlan { github, release }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     home: &HomePaths,
-    repo: &str,
-    requested_ref: &str,
-    resolved: &Resolved,
+    global: &GlobalConfig,
+    plan: &Plan,
     target: &Path,
-    timeout_secs: u64,
     options: &Options,
     report: &mut Report,
 ) -> Result<()> {
@@ -299,58 +573,201 @@ async fn apply(
             parent.display()
         );
     }
-    check_tools().await?;
+    if matches!(plan, Plan::Git(_)) {
+        check_tools().await?;
+    }
 
     // Show the exact source and destination before any build code runs. This
     // matters for a one-shot `--yes` invocation that did not print a preview
     // first. stderr keeps JSON stdout clean.
     if options.announce {
-        eprintln!(
-            "self-update: selected {requested_ref} at {}; replacing {}",
-            resolved.revision,
-            target.display()
-        );
+        match plan {
+            Plan::Git(plan) => eprintln!(
+                "self-update: selected {} at {}; replacing {}",
+                plan.requested_ref,
+                plan.resolved.revision,
+                target.display()
+            ),
+            Plan::Binary(plan) => eprintln!(
+                "self-update: release {} asset {} at {}; replacing {}",
+                plan.release.tag,
+                plan.release.asset_name,
+                plan.release.revision.as_deref().unwrap_or("unknown"),
+                target.display()
+            ),
+        }
     }
 
     // Subprocesses run with the checkout as their working directory, so the
     // staging path must be absolute even when --home was relative.
     let stage_root = std::path::absolute(home.cache_dir.join("self-update"))
-        .context("resolving the self-update build directory")?;
+        .context("resolving the self-update work directory")?;
     std::fs::create_dir_all(&stage_root)
         .with_context(|| format!("creating {}", stage_root.display()))?;
     let stage = tempfile::Builder::new()
-        .prefix("build-")
+        .prefix("run-")
         .tempdir_in(&stage_root)
         .with_context(|| {
             format!(
-                "creating isolated build directory under {}",
+                "creating isolated work directory under {}",
                 stage_root.display()
             )
         })?;
     report.actions.push(format!(
-        "isolated build directory: {}",
+        "isolated work directory: {}",
         stage.path().display()
     ));
 
-    let checkout = stage.path().join("checkout");
-    prepare_checkout(repo, resolved, &checkout).await?;
-    let source_version = verify_checkout(&checkout)?;
-    report.actions.push(format!(
-        "checked out {} (updatium {source_version})",
-        build_info::short_revision(&resolved.revision)
-    ));
+    let candidate = match plan {
+        Plan::Git(plan) => {
+            let checkout = stage.path().join("checkout");
+            prepare_checkout(&plan.repo, &plan.resolved, &checkout).await?;
+            let source_version = verify_checkout(&checkout)?;
+            report.actions.push(format!(
+                "checked out {} (updatium {source_version})",
+                build_info::short_revision(&plan.resolved.revision)
+            ));
+            let target_dir = stage.path().join("target");
+            let build_timeout = options
+                .build_timeout
+                .unwrap_or_else(|| Duration::from_secs(global.self_update.timeout_secs));
+            let candidate = build_candidate(&checkout, &target_dir, build_timeout).await?;
+            report
+                .actions
+                .push("cargo build --release --locked completed".into());
+            report.actions.push(format!(
+                "requested ref {} resolved to {}",
+                plan.requested_ref, plan.resolved.revision
+            ));
+            candidate
+        }
+        Plan::Binary(plan) => {
+            let downloads = stage.path().join("downloads");
+            let max_bytes = global.max_download_mb.saturating_mul(1024 * 1024);
+            let timeout = Duration::from_secs(global.download_timeout_secs);
+            let archive = binary::download_archive(
+                &plan.github,
+                &plan.release,
+                &downloads,
+                max_bytes,
+                timeout,
+            )
+            .await?;
+            report.actions.push(format!(
+                "downloaded and verified {} ({})",
+                plan.release.asset_name, plan.release.asset_sha256
+            ));
+            let candidate = stage.path().join("updatium");
+            binary::extract_updatium(&archive, &candidate)?;
+            report
+                .actions
+                .push(format!("extracted {}", candidate.display()));
+            candidate
+        }
+    };
 
-    let target_dir = stage.path().join("target");
-    let build_timeout = options
-        .build_timeout
-        .unwrap_or_else(|| Duration::from_secs(timeout_secs));
-    let candidate = build_candidate(&checkout, &target_dir, build_timeout).await?;
-    report
-        .actions
-        .push("cargo build --release --locked completed".into());
     validate_executable_file(&candidate)?;
     let candidate_version = executable_version(&candidate).await?;
     report.candidate_version = Some(candidate_version);
+    report.candidate_revision = match plan {
+        Plan::Git(plan) => Some(plan.resolved.revision.clone()),
+        Plan::Binary(plan) => {
+            let info = binary::candidate_info(&candidate).await?;
+            if let Some(info) = &info {
+                report.actions.push(format!(
+                    "candidate build identity: {} revision {}",
+                    info.version,
+                    info.revision.as_deref().unwrap_or("unknown")
+                ));
+                if info.dirty {
+                    report
+                        .warnings
+                        .push("release asset reports a dirty source build".into());
+                }
+                if let (Some(expected), Some(actual)) =
+                    (plan.release.revision.as_deref(), info.revision.as_deref())
+                    && !expected.eq_ignore_ascii_case(actual)
+                {
+                    report.warnings.push(format!(
+                        "release metadata names revision {}, but the asset reports {}",
+                        build_info::short_revision(expected),
+                        build_info::short_revision(actual)
+                    ));
+                }
+            } else {
+                report.warnings.push(
+                    "release asset does not report build identity; using release metadata".into(),
+                );
+            }
+            let actual = info
+                .as_ref()
+                .and_then(|info| info.revision.clone())
+                .or_else(|| plan.release.revision.clone());
+            if report.resolved_revision == "unknown"
+                && let Some(actual) = &actual
+            {
+                report.resolved_revision = actual.clone();
+            }
+            actual
+        }
+    };
+
+    if let Plan::Binary(plan) = plan {
+        if let (Some(current), Some(candidate_revision)) = (
+            report.current_revision.as_deref(),
+            report.candidate_revision.as_deref(),
+        ) {
+            let relation =
+                match binary::revision_relation(&plan.github, current, candidate_revision).await {
+                    Ok(relation) => relation,
+                    Err(error) => {
+                        report.warnings.push(format!(
+                            "could not verify the candidate revision relation: {error:#}"
+                        ));
+                        RevisionRelation::Unknown
+                    }
+                };
+            report.revision_relation = Some(relation);
+            match relation {
+                RevisionRelation::Same if !report.current_dirty => {
+                    report.status = Status::UpToDate;
+                    report.actions.push(
+                        "candidate reports the running revision; nothing was replaced".into(),
+                    );
+                    return Ok(());
+                }
+                RevisionRelation::Same | RevisionRelation::Ahead => {}
+                RevisionRelation::Behind
+                | RevisionRelation::Diverged
+                | RevisionRelation::Unknown => {
+                    if !options.allow_downgrade {
+                        report.status = Status::Blocked;
+                        bail!(
+                            "candidate release {} reports revision {}, which is not provably newer than running revision {}; \
+                             pass --allow-downgrade only if intentional",
+                            plan.release.tag,
+                            build_info::short_revision(candidate_revision),
+                            build_info::short_revision(current)
+                        );
+                    }
+                    report.warnings.push(
+                        "installing a release that is not provably newer because --allow-downgrade was given"
+                            .into(),
+                    );
+                }
+            }
+        } else if report.current_revision.is_some()
+            && report.candidate_revision.is_none()
+            && !options.allow_downgrade
+        {
+            report.status = Status::Blocked;
+            bail!(
+                "candidate release does not report a source revision; cannot prove it is newer than the running build; \
+                 pass --allow-downgrade only if intentional"
+            );
+        }
+    }
+
     let candidate_hash = sha256_file(&candidate)?;
     let target_hash = sha256_file(&target)?;
     report.candidate_sha256 = Some(candidate_hash.clone());
@@ -363,12 +780,12 @@ async fn apply(
     }
     report.actions.push(format!(
         "candidate {} is {}",
-        build_info::short_revision(&resolved.revision),
+        report
+            .candidate_revision
+            .as_deref()
+            .map(build_info::short_revision)
+            .unwrap_or("unknown"),
         candidate_hash
-    ));
-    report.actions.push(format!(
-        "requested ref {requested_ref} resolved to {}",
-        resolved.revision
     ));
 
     let activation = activate(&candidate, &target)?;
@@ -881,14 +1298,21 @@ fn log_event(home: &HomePaths, kind: &str, report: &Report) {
         return;
     }
     let detail = serde_json::json!({
+        "mode": report.mode,
         "source": report.source,
         "requested_ref": report.requested_ref,
         "resolved_revision": report.resolved_revision,
+        "release_tag": report.release_tag,
+        "release_url": report.release_url,
+        "asset_name": report.asset_name,
+        "asset_sha256": report.asset_sha256,
+        "revision_relation": report.revision_relation,
         "executable": report.executable.target,
         "current_version": report.current_version,
         "current_revision": report.current_revision,
         "previous_executable_sha256": report.previous_executable_sha256,
         "candidate_version": report.candidate_version,
+        "candidate_revision": report.candidate_revision,
         "candidate_sha256": report.candidate_sha256,
         "status": report.status,
         "failed": report.failed,
@@ -1012,13 +1436,38 @@ fn validate_executable_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Run a freshly written candidate without treating a transient Linux
+/// `ETXTBSY` as a validation failure. A concurrent `fork` in another thread can
+/// briefly inherit the write descriptor even after this thread closed it; the
+/// child releases it at `exec`.
+async fn run_executable_with_retry(argv: &[String], timeout: Duration) -> Result<exec::RunOut> {
+    const ETXTBSY: i32 = 26;
+    const ATTEMPTS: usize = 20;
+    for attempt in 0..ATTEMPTS {
+        match exec::run(argv, None, timeout, true).await {
+            Err(error)
+                if attempt + 1 < ATTEMPTS
+                    && error.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|error| error.raw_os_error() == Some(ETXTBSY))
+                    }) =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("retry loop returns on its final attempt")
+}
+
 async fn executable_version(path: &Path) -> Result<String> {
     validate_executable_file(path)?;
     let path_text = path
         .to_str()
         .with_context(|| format!("candidate path {} is not valid UTF-8", path.display()))?;
     let argv = vec![path_text.to_string(), "--version".to_string()];
-    let output = exec::run(&argv, None, VERSION_TIMEOUT, true)
+    let output = run_executable_with_retry(&argv, VERSION_TIMEOUT)
         .await
         .with_context(|| format!("running {} --version", path.display()))?;
     if !output.status {

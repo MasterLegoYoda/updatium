@@ -55,33 +55,33 @@ impl GithubReleases {
     /// GITHUB_TOKEN env. Never logged, never persisted.
     async fn bearer(&self) -> Option<String> {
         self.token
-            .get_or_init(|| async {
-                if !self.token_cmd.is_empty() {
-                    match crate::exec::run(
-                        &self.token_cmd,
-                        None,
-                        std::time::Duration::from_secs(30),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(out) if out.status => {
-                            let line = out.stdout_tail.lines().next().unwrap_or("").trim();
-                            if !line.is_empty() {
-                                return Some(line.to_string());
-                            }
-                        }
-                        _ => {} // fall through to env; never fail check over token lookup
-                    }
-                }
-                std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty())
-            })
+            .get_or_init(|| resolve_token(&self.token_cmd))
             .await
             .clone()
     }
 }
 
-fn validate_repo(repo: &str) -> Result<(&str, &str)> {
+/// Resolve a GitHub token once: `token_cmd` stdout first line, else
+/// `GITHUB_TOKEN`. Token lookup failures are non-fatal. Shared with
+/// `self-update` so both paths use the same credential policy.
+pub(crate) async fn resolve_token(token_cmd: &[String]) -> Option<String> {
+    if !token_cmd.is_empty() {
+        match crate::exec::run(token_cmd, None, std::time::Duration::from_secs(30), true).await {
+            Ok(out) if out.status => {
+                let line = out.stdout_tail.lines().next().unwrap_or("").trim();
+                if !line.is_empty() {
+                    return Some(line.to_string());
+                }
+            }
+            _ => {} // fall through to env; never fail over token lookup
+        }
+    }
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+}
+
+pub(crate) fn validate_repo(repo: &str) -> Result<(&str, &str)> {
     let parts: Vec<&str> = repo.split('/').collect();
     if parts.len() != 2
         || parts.iter().any(|p| {

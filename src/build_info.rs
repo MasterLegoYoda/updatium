@@ -5,6 +5,8 @@
 //! Builds without repository metadata report an unknown identity rather than
 //! pretending an unchanged package version means an unchanged executable.
 
+use serde::Serialize;
+
 /// Package version shown by `--version`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,4 +19,21 @@ pub const DIRTY: bool = option_env!("UPDATIUM_BUILD_DIRTY").is_some();
 /// A short revision suitable for status output.
 pub fn short_revision(revision: &str) -> &str {
     &revision[..revision.len().min(12)]
+}
+
+/// Machine-readable provenance for the running binary and for candidate
+/// validation by `self-update`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Info {
+    pub version: &'static str,
+    pub revision: Option<&'static str>,
+    pub dirty: bool,
+}
+
+pub fn info() -> Info {
+    Info {
+        version: VERSION,
+        revision: REVISION,
+        dirty: DIRTY,
+    }
 }

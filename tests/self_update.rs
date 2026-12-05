@@ -94,6 +94,7 @@ fn options(repo: &Path, target: &Path) -> Options {
         git_ref: Some("v1".into()),
         target: Some(target.to_path_buf()),
         build_timeout: Some(Duration::from_secs(180)),
+        source: Some(updatium::config::SelfUpdateSource::Git),
         ..Default::default()
     }
 }
@@ -160,6 +161,29 @@ async fn successful_update_builds_activates_and_recognizes_current_revision() {
             .actions
             .iter()
             .any(|action| action.contains("no build"))
+    );
+}
+
+#[tokio::test]
+async fn auto_falls_back_to_source_without_github_metadata() {
+    let home = tempfile::tempdir().unwrap();
+    let (repo, _) = repository(r#"fn main() { println!("updatium 9.9.9"); }"#);
+    let target = home.path().join("bin/updatium");
+    executable_script(&target, "updatium 0.1.0");
+    let mut opts = options(repo.path(), &target);
+    opts.source = None;
+    opts.git_ref = None;
+
+    let report = run(Some(home.path()), &opts)
+        .await
+        .expect("auto source fallback");
+    assert_eq!(report.status, Status::Applied, "{report:#?}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("falling back to a source build")),
+        "{report:#?}"
     );
 }
 
@@ -282,6 +306,8 @@ fn cli_check_resolves_and_reports_without_replacing_anything() {
             &home.path().display().to_string(),
             "self-update",
             "--check",
+            "--source",
+            "git",
             "--repo-url",
             &repo.path().display().to_string(),
             "--ref",

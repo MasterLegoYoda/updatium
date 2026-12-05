@@ -125,6 +125,12 @@ pub enum Cmd {
         /// Override the selected branch, tag, HEAD, or full commit
         #[arg(long = "ref", value_name = "REF")]
         git_ref: Option<String>,
+        /// Payload source: prefer verified release assets, build from Git, or require a release
+        #[arg(long, value_enum)]
+        source: Option<crate::config::SelfUpdateSource>,
+        /// Allow installing a release older than the running build
+        #[arg(long)]
+        allow_downgrade: bool,
     },
     /// Release an app's version pin without changing its other policies
     Unpin {
@@ -192,6 +198,8 @@ pub enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show version and embedded Git provenance
+    BuildInfo,
     /// List provider and installer plugins (builtins + discovered externals)
     Plugins {
         /// JSON output
@@ -718,9 +726,19 @@ fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
 }
 
 fn print_self_update_report(report: &crate::self_update::Report) {
+    println!("mode:              {}", report.mode.label());
     println!("source:            {}", report.source);
     println!("requested ref:     {}", report.requested_ref);
     println!("resolved revision: {}", report.resolved_revision);
+    if let Some(tag) = &report.release_tag {
+        println!("release:           {tag}");
+    }
+    if let Some(asset) = &report.asset_name {
+        println!("asset:             {asset}");
+    }
+    if let Some(relation) = report.revision_relation {
+        println!("revision relation: {}", relation.label());
+    }
     let revision = report
         .current_revision
         .as_deref()
@@ -1027,6 +1045,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             yes,
             repo_url,
             git_ref,
+            source,
+            allow_downgrade,
         } => {
             anyhow::ensure!(
                 !(*check && *yes),
@@ -1037,6 +1057,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 apply: *yes,
                 repo_url: repo_url.clone(),
                 git_ref: git_ref.clone(),
+                source: *source,
+                allow_downgrade: *allow_downgrade,
                 announce: true,
                 ..Default::default()
             };
@@ -1128,6 +1150,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                         ev.detail.as_deref().unwrap_or("")
                     );
                 }
+            }
+            Ok(0)
+        }
+        Cmd::BuildInfo => {
+            let info = crate::build_info::info();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "updatium {} (revision {}, {})",
+                    info.version,
+                    info.revision
+                        .map(crate::build_info::short_revision)
+                        .unwrap_or("unknown"),
+                    if info.dirty { "dirty source" } else { "clean" }
+                );
             }
             Ok(0)
         }
