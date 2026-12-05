@@ -5,7 +5,9 @@ use updatium::store::Store;
 fn setup(home: &Path) {
     let apps = home.join("config/apps.d");
     std::fs::create_dir_all(&apps).unwrap();
-    std::fs::write(apps.join("demo.toml"), r#"
+    std::fs::write(
+        apps.join("demo.toml"),
+        r#"
 id = "demo"
 provider = "html-links"
 url = "https://example.com/"
@@ -13,7 +15,9 @@ link_regex = 'href="(?P<href>[^\"]+\.AppImage)"'
 version_capture = '(?P<version>\d+\.\d+\.\d+)'
 [install]
 type = "appimage"
-"#).unwrap();
+"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -24,7 +28,9 @@ fn untrack_retains_installation_state_and_history() {
     std::fs::write(&file, b"user data").unwrap();
     let store = Store::open(&home.path().join("state/state.db")).unwrap();
     store.sync_apps(&[("demo", "html-links", true)]).unwrap();
-    store.record_install("demo", "1.0.0", Some((&file, false))).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&file, false)))
+        .unwrap();
     let engine = Engine::new(Some(home.path())).unwrap();
     let preview = engine.preview_untrack("demo").unwrap();
     assert!(home.path().join("config/apps.d/demo.toml").exists());
@@ -43,7 +49,9 @@ fn legacy_installation_and_changed_confirmation_are_preserved() {
     std::fs::write(&file, b"adopted").unwrap();
     let store = Store::open(&home.path().join("state/state.db")).unwrap();
     store.sync_apps(&[("demo", "html-links", true)]).unwrap();
-    store.record_install("demo", "1.0.0", Some((&file, false))).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&file, false)))
+        .unwrap();
     let engine = Engine::new(Some(home.path())).unwrap();
     let preview = engine.preview_uninstall("demo").unwrap();
     assert!(preview.removable.is_empty());
@@ -84,7 +92,9 @@ fn uninstall_removes_only_unchanged_manifest_entries() {
     std::fs::write(&foreign, b"unknown").unwrap();
     let store = Store::open(&home.path().join("state/state.db")).unwrap();
     store.sync_apps(&[("demo", "html-links", true)]).unwrap();
-    store.record_install("demo", "1.0.0", Some((&root, true))).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&root, true)))
+        .unwrap();
     let mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o7777;
     let fingerprint = format!("file:{mode:o}:{}", hex::encode(Sha256::digest(b"owned")));
     let manifest = serde_json::json!([
@@ -92,7 +102,11 @@ fn uninstall_removes_only_unchanged_manifest_entries() {
         {"path": modified, "fingerprint": "file:644:wrong", "installation": true}
     ]);
     let db = rusqlite::Connection::open(home.path().join("state/state.db")).unwrap();
-    db.execute("INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', ?1)", [manifest.to_string()]).unwrap();
+    db.execute(
+        "INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', ?1)",
+        [manifest.to_string()],
+    )
+    .unwrap();
     let engine = Engine::new(Some(home.path())).unwrap();
     let preview = engine.preview_uninstall("demo").unwrap();
     assert_eq!(preview.removable.len(), 1);
@@ -107,19 +121,29 @@ fn uninstall_removes_only_unchanged_manifest_entries() {
 async fn installed_files_links_and_desktop_are_removed_without_unowned_files() {
     let repo = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
-        let status = std::process::Command::new("git").args(args).current_dir(repo.path())
-            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
-            .status().unwrap();
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap();
         assert!(status.success());
     };
     git(&["init", "-q"]);
     std::fs::write(repo.path().join("content"), b"installed").unwrap();
-    git(&["add", "."]); git(&["commit", "-qm", "one"]); git(&["tag", "b1000"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    git(&["tag", "b1000"]);
     let home = tempfile::tempdir().unwrap();
     let apps = home.path().join("config/apps.d");
     std::fs::create_dir_all(&apps).unwrap();
-    std::fs::write(apps.join("demo.toml"), format!(r#"
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
 id = "demo"
 provider = "source-build"
 repo_url = "{}"
@@ -133,10 +157,17 @@ type = "dir"
 link_bins = ["tool"]
 [install.desktop]
 name = "Demo"
-"#, repo.path().display())).unwrap();
+"#,
+            repo.path().display()
+        ),
+    )
+    .unwrap();
     let engine = Engine::new(Some(home.path())).unwrap();
     let report = engine.update("demo", &Default::default()).await.unwrap();
-    assert!(report.installed && report.recorded && report.integration_failures.is_empty(), "{report:?}");
+    assert!(
+        report.installed && report.recorded && report.integration_failures.is_empty(),
+        "{report:?}"
+    );
     let root = home.path().join("state/installs/demo/current");
     let link = home.path().join("state/bin/tool");
     let desktop = home.path().join("state/applications/updatium.demo.desktop");

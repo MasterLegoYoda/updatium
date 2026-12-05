@@ -45,11 +45,7 @@ impl Provider for Flatpak {
         )
         .await
         .context("running flatpak remote-ls")?;
-        anyhow::ensure!(
-            out.status,
-            "flatpak remote-ls failed:\n{}",
-            out.stderr_tail
-        );
+        anyhow::ensure!(out.status, "flatpak remote-ls failed:\n{}", out.stderr_tail);
         parse_remote_ls(
             &out.stdout_tail,
             &cfg.app_id,
@@ -74,9 +70,7 @@ pub fn parse_remote_ls(
         ),
     }
     let re = match branch_regex {
-        Some(r) => Some(
-            Regex::new(r).with_context(|| format!("flatpak: bad branch_regex '{r}'"))?,
-        ),
+        Some(r) => Some(Regex::new(r).with_context(|| format!("flatpak: bad branch_regex '{r}'"))?),
         None => None,
     };
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -87,7 +81,8 @@ pub fn parse_remote_ls(
             continue;
         }
         let mut fields = line.split('\t');
-        let (Some(app), Some(version), Some(branch)) = (fields.next(), fields.next(), fields.next())
+        let (Some(app), Some(version), Some(branch)) =
+            (fields.next(), fields.next(), fields.next())
         else {
             continue; // malformed row: skip
         };
@@ -177,13 +172,15 @@ mod tests {
 
     #[test]
     fn branch_regex_filters() {
-        let rows = "org.qbittorrent.qBittorrent\t5.2.3\tstable\norg.qbittorrent.qBittorrent\t6.0b1\tbeta";
+        let rows =
+            "org.qbittorrent.qBittorrent\t5.2.3\tstable\norg.qbittorrent.qBittorrent\t6.0b1\tbeta";
         assert_eq!(versions(rows, "auto", Some("^stable$")), ["5.2.3"]);
     }
 
     #[test]
     fn other_apps_skipped() {
-        let rows = "org.mozilla.firefox\t142.0.1\t142.0\norg.qbittorrent.qBittorrent\t5.2.3\tstable";
+        let rows =
+            "org.mozilla.firefox\t142.0.1\t142.0\norg.qbittorrent.qBittorrent\t5.2.3\tstable";
         assert_eq!(versions(rows, "auto", None), ["5.2.3"]);
     }
 
@@ -195,7 +192,8 @@ mod tests {
 
     #[test]
     fn multiple_matching_branches_are_rejected() {
-        let rows = "org.qbittorrent.qBittorrent\t5.2.3\tstable\norg.qbittorrent.qBittorrent\t6.0b1\tbeta";
+        let rows =
+            "org.qbittorrent.qBittorrent\t5.2.3\tstable\norg.qbittorrent.qBittorrent\t6.0b1\tbeta";
         for field in ["auto", "version", "branch"] {
             for regex in [None, Some("stable|beta")] {
                 let err = parse_remote_ls(rows, QBITTORRENT, field, regex).unwrap_err();
@@ -208,7 +206,8 @@ mod tests {
 
     #[test]
     fn blank_and_nonblank_branches_are_ambiguous() {
-        let rows = "org.qbittorrent.qBittorrent\t1.2.3\t\norg.qbittorrent.qBittorrent\t1.2.4\tstable";
+        let rows =
+            "org.qbittorrent.qBittorrent\t1.2.3\t\norg.qbittorrent.qBittorrent\t1.2.4\tstable";
         for field in ["auto", "version", "branch"] {
             assert!(parse_remote_ls(rows, QBITTORRENT, field, None).is_err());
         }
@@ -232,9 +231,13 @@ mod tests {
 
     #[test]
     fn invalid_version_field_bails() {
-        let err =
-            parse_remote_ls("org.qbittorrent.qBittorrent\t1.2.3\tstable", QBITTORRENT, "bogus", None)
-                .unwrap_err();
+        let err = parse_remote_ls(
+            "org.qbittorrent.qBittorrent\t1.2.3\tstable",
+            QBITTORRENT,
+            "bogus",
+            None,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("version_field"), "{err}");
     }
 
@@ -252,6 +255,9 @@ mod tests {
 
     #[test]
     fn blank_branch_with_version_still_releases() {
-        assert_eq!(versions("org.qbittorrent.qBittorrent\t1.2.3\t", "auto", None), ["1.2.3"]);
+        assert_eq!(
+            versions("org.qbittorrent.qBittorrent\t1.2.3\t", "auto", None),
+            ["1.2.3"]
+        );
     }
 }

@@ -125,12 +125,14 @@ pub async fn run_probe(cmd: &[String]) -> Result<String> {
     }
     let expanded = expand_argv(cmd);
     let mut command = tokio::process::Command::new(&expanded[0]);
-    command.args(&expanded[1..])
+    command
+        .args(&expanded[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let mut child = command.spawn()
+    let mut child = command
+        .spawn()
         .with_context(|| format!("spawning probe {}", expanded[0]))?;
 
     async fn read_probe_stream<R: tokio::io::AsyncRead + Unpin>(
@@ -141,7 +143,10 @@ pub async fn run_probe(cmd: &[String]) -> Result<String> {
         let mut output = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
-            let n = pipe.read(&mut chunk).await.with_context(|| format!("reading probe {name}"))?;
+            let n = pipe
+                .read(&mut chunk)
+                .await
+                .with_context(|| format!("reading probe {name}"))?;
             if n == 0 {
                 return Ok(output);
             }
@@ -161,7 +166,8 @@ pub async fn run_probe(cmd: &[String]) -> Result<String> {
             read_probe_stream(stdout, "stdout"),
             read_probe_stream(stderr, "stderr"),
         )
-    }).await;
+    })
+    .await;
 
     let (status, stdout, stderr) = match result {
         Ok(Ok(result)) => result,
@@ -175,7 +181,10 @@ pub async fn run_probe(cmd: &[String]) -> Result<String> {
         }
     };
     if !status.success() {
-        bail!("probe exited with {status}; stderr: {}", String::from_utf8_lossy(&stderr));
+        bail!(
+            "probe exited with {status}; stderr: {}",
+            String::from_utf8_lossy(&stderr)
+        );
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
@@ -198,11 +207,7 @@ pub async fn run(
 /// Like [`run`] with capture, but retains the FULL stdout/stderr (no tail cap).
 /// For commands whose meaningful output exceeds the 200-line tail, e.g.
 /// `flatpak remote-ls` listing an entire remote.
-pub async fn run_full(
-    cmd: &[String],
-    cwd: Option<&Path>,
-    timeout: Duration,
-) -> Result<RunOut> {
+pub async fn run_full(cmd: &[String], cwd: Option<&Path>, timeout: Duration) -> Result<RunOut> {
     run_impl(cmd, cwd, timeout, true, None, &[], None).await
 }
 
@@ -216,9 +221,20 @@ pub async fn run_with_stdin(
     stdin_bytes: Option<&[u8]>,
     env: &[(&str, &str)],
 ) -> Result<RunOut> {
-    let env_pairs: Vec<(String, String)> =
-        env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    run_impl(cmd, cwd, timeout, capture, stdin_bytes, &env_pairs, Some(TAIL_LINES)).await
+    let env_pairs: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    run_impl(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        stdin_bytes,
+        &env_pairs,
+        Some(TAIL_LINES),
+    )
+    .await
 }
 
 /// Like [`run`] but overlays `env` on top of inherited environment variables.
@@ -232,47 +248,111 @@ pub async fn run_env(
 ) -> Result<RunOut> {
     let env_pairs: Vec<(String, String)> =
         env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    run_impl(cmd, cwd, timeout, capture, None, &env_pairs, Some(TAIL_LINES)).await
+    run_impl(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        None,
+        &env_pairs,
+        Some(TAIL_LINES),
+    )
+    .await
 }
 
 /// Execute with an explicit proxy, overriding inherited proxy and bypass settings.
 pub async fn run_proxy(
-    cmd: &[String], cwd: Option<&Path>, timeout: Duration, capture: bool, proxy: Option<&str>,
+    cmd: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    capture: bool,
+    proxy: Option<&str>,
 ) -> Result<RunOut> {
-    run_impl_proxy(cmd, cwd, timeout, capture, None, &[], Some(TAIL_LINES), proxy).await
+    run_impl_proxy(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        None,
+        &[],
+        Some(TAIL_LINES),
+        proxy,
+    )
+    .await
 }
 
 /// Like [`run_proxy`], retaining complete stdout and stderr.
 pub async fn run_full_proxy(
-    cmd: &[String], cwd: Option<&Path>, timeout: Duration, proxy: Option<&str>,
+    cmd: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    proxy: Option<&str>,
 ) -> Result<RunOut> {
     run_impl_proxy(cmd, cwd, timeout, true, None, &[], None, proxy).await
 }
 
 /// Like [`run_with_stdin`], with an explicit proxy taking precedence over `env`.
 pub async fn run_with_stdin_proxy(
-    cmd: &[String], cwd: Option<&Path>, timeout: Duration, capture: bool,
-    stdin_bytes: Option<&[u8]>, env: &[(&str, &str)], proxy: Option<&str>,
+    cmd: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    capture: bool,
+    stdin_bytes: Option<&[u8]>,
+    env: &[(&str, &str)],
+    proxy: Option<&str>,
 ) -> Result<RunOut> {
-    let env_pairs: Vec<(String, String)> =
-        env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-    run_impl_proxy(cmd, cwd, timeout, capture, stdin_bytes, &env_pairs, Some(TAIL_LINES), proxy).await
+    let env_pairs: Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    run_impl_proxy(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        stdin_bytes,
+        &env_pairs,
+        Some(TAIL_LINES),
+        proxy,
+    )
+    .await
 }
 
 /// Like [`run_env`], with an explicit proxy taking precedence over `env`.
 pub async fn run_env_proxy(
-    cmd: &[String], cwd: Option<&Path>, timeout: Duration,
-    env: &std::collections::BTreeMap<String, String>, capture: bool, proxy: Option<&str>,
+    cmd: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    env: &std::collections::BTreeMap<String, String>,
+    capture: bool,
+    proxy: Option<&str>,
 ) -> Result<RunOut> {
     let env_pairs: Vec<(String, String)> =
         env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    run_impl_proxy(cmd, cwd, timeout, capture, None, &env_pairs, Some(TAIL_LINES), proxy).await
+    run_impl_proxy(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        None,
+        &env_pairs,
+        Some(TAIL_LINES),
+        proxy,
+    )
+    .await
 }
 
 /// Apply a configured proxy to a subprocess without modifying the parent environment.
 pub fn configure_proxy(command: &mut tokio::process::Command, proxy: Option<&str>) {
     if let Some(proxy) = proxy {
-        for key in ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        for key in [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        ] {
             command.env(key, proxy);
         }
         command.env_remove("no_proxy");
@@ -289,7 +369,17 @@ async fn run_impl(
     env: &[(String, String)],
     tail_lines: Option<usize>,
 ) -> Result<RunOut> {
-    run_impl_proxy(cmd, cwd, timeout, capture, stdin_bytes, env, tail_lines, None).await
+    run_impl_proxy(
+        cmd,
+        cwd,
+        timeout,
+        capture,
+        stdin_bytes,
+        env,
+        tail_lines,
+        None,
+    )
+    .await
 }
 
 async fn run_impl_proxy(
@@ -416,20 +506,37 @@ mod tests {
             ("no_proxy".into(), "*".into()),
             ("NO_PROXY".into(), "*".into()),
         ]);
-        let out = run_env_proxy(&cmd, None, Duration::from_secs(5), &env, true, Some("http://proxy:8080"))
-            .await.unwrap();
+        let out = run_env_proxy(
+            &cmd,
+            None,
+            Duration::from_secs(5),
+            &env,
+            true,
+            Some("http://proxy:8080"),
+        )
+        .await
+        .unwrap();
         assert!(out.status);
-        assert_eq!(out.stdout_tail, "http://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nunset\nunset");
+        assert_eq!(
+            out.stdout_tail,
+            "http://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nhttp://proxy:8080\nunset\nunset"
+        );
     }
 
     #[tokio::test]
     async fn absent_proxy_preserves_environment_overlay() {
-        let cmd = vec!["sh".into(), "-c".into(), "printf '%s %s' \"$http_proxy\" \"$NO_PROXY\"".into()];
+        let cmd = vec![
+            "sh".into(),
+            "-c".into(),
+            "printf '%s %s' \"$http_proxy\" \"$NO_PROXY\"".into(),
+        ];
         let env = BTreeMap::from([
             ("http_proxy".into(), "http://existing:1".into()),
             ("NO_PROXY".into(), "*".into()),
         ]);
-        let out = run_env_proxy(&cmd, None, Duration::from_secs(5), &env, true, None).await.unwrap();
+        let out = run_env_proxy(&cmd, None, Duration::from_secs(5), &env, true, None)
+            .await
+            .unwrap();
         assert!(out.status);
         assert_eq!(out.stdout_tail, "http://existing:1 *");
     }
@@ -515,9 +622,7 @@ mod tests {
             "-c".to_string(),
             "seq 1 500".to_string(),
         ];
-        let o = run_full(&cmd, None, Duration::from_secs(10))
-            .await
-            .unwrap();
+        let o = run_full(&cmd, None, Duration::from_secs(10)).await.unwrap();
         assert!(o.status);
         assert_eq!(o.stdout_tail.lines().count(), 500);
         assert_eq!(o.stdout_tail.lines().next(), Some("1"));
@@ -544,20 +649,26 @@ mod tests {
             "printf ready > ready; while [ ! -e release ]; do sleep 0.05; done; printf executed > side_effect".to_string(),
         ];
         let cwd = dir.path().to_owned();
-        let task = tokio::spawn(async move {
-            run(&cmd, Some(&cwd), Duration::from_secs(10), false).await
-        });
+        let task =
+            tokio::spawn(
+                async move { run(&cmd, Some(&cwd), Duration::from_secs(10), false).await },
+            );
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while !ready.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.expect("child did not signal readiness");
+        })
+        .await
+        .expect("child did not signal readiness");
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         std::fs::write(dir.path().join("release"), b"go").unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert!(!side_effect.exists(), "cancelled child executed its delayed side effect");
+        assert!(
+            !side_effect.exists(),
+            "cancelled child executed its delayed side effect"
+        );
     }
 
     #[tokio::test]

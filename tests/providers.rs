@@ -47,12 +47,15 @@ async fn gh_check(base: &str, include_prereleases: bool) -> anyhow::Result<Vec<R
 
 #[tokio::test]
 async fn github_release_url_accepts_only_http_and_https() {
-    use axum::{extract::RawQuery, routing::get, Router};
+    use axum::{Router, extract::RawQuery, routing::get};
 
     let router = Router::new().route(
         "/gh/repos/demo/app/releases",
         get(|RawQuery(query): RawQuery| async move {
-            if query.as_deref().is_some_and(|q| q.split('&').any(|part| part == "page=1")) {
+            if query
+                .as_deref()
+                .is_some_and(|q| q.split('&').any(|part| part == "page=1"))
+            {
                 r#"[
                     {"tag_name":"https", "html_url":"https://github.com/demo/app/releases/tag/v1"},
                     {"tag_name":"http", "html_url":"http://example.com/changelog"},
@@ -72,8 +75,19 @@ async fn github_release_url_accepts_only_http_and_https() {
 
     let releases = gh_check(&base, false).await.unwrap();
     assert_eq!(releases.len(), 6);
-    let url = |version: &str| releases.iter().find(|r| r.version == version).unwrap().release_url.as_ref().map(|u| u.as_str());
-    assert_eq!(url("https"), Some("https://github.com/demo/app/releases/tag/v1"));
+    let url = |version: &str| {
+        releases
+            .iter()
+            .find(|r| r.version == version)
+            .unwrap()
+            .release_url
+            .as_ref()
+            .map(|u| u.as_str())
+    };
+    assert_eq!(
+        url("https"),
+        Some("https://github.com/demo/app/releases/tag/v1")
+    );
     assert_eq!(url("http"), Some("http://example.com/changelog"));
     for version in ["missing", "invalid", "scheme", "wrong-type"] {
         assert_eq!(url(version), None, "{version}");
@@ -85,7 +99,12 @@ async fn github_release_url_accepts_only_http_and_https() {
 fn plugin_release_without_url_remains_compatible() {
     let release: Release = serde_json::from_str(r#"{"version":"1.0"}"#).unwrap();
     assert!(release.release_url.is_none());
-    assert!(serde_json::to_value(release).unwrap().get("release_url").is_none());
+    assert!(
+        serde_json::to_value(release)
+            .unwrap()
+            .get("release_url")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -160,7 +179,8 @@ async fn github_tag_filter_does_not_match_release_display_name() {
     let http = net::build_client().unwrap();
     let releases = GithubReleases::new(vec![])
         .check(&app(SourceKind::GithubReleases(cfg), false), &http)
-        .await.unwrap();
+        .await
+        .unwrap();
     assert!(releases.is_empty(), "{releases:?}");
 }
 

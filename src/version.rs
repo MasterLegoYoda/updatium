@@ -24,7 +24,10 @@ pub fn same_version_class(a: &str, b: &str) -> bool {
 }
 
 fn semantic_version(tag: &str) -> Option<semver::Version> {
-    let tag = tag.strip_prefix('v').or_else(|| tag.strip_prefix('V')).unwrap_or(tag);
+    let tag = tag
+        .strip_prefix('v')
+        .or_else(|| tag.strip_prefix('V'))
+        .unwrap_or(tag);
     if let Ok(version) = semver::Version::parse(tag) {
         return Some(version);
     }
@@ -35,18 +38,29 @@ fn semantic_version(tag: &str) -> Option<semver::Version> {
     let core = &tag[..end];
     let mut parts = core.split('.');
     let (Some(major), Some(minor), patch, None) =
-        (parts.next(), parts.next(), parts.next(), parts.next()) else {
-            return None;
-        };
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
     let parts = [major, minor, patch.unwrap_or("0")];
-    if !parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+    if !parts
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let normalized = parts.map(|part| {
         let stripped = part.trim_start_matches('0');
         if stripped.is_empty() { "0" } else { stripped }
     });
-    semver::Version::parse(&format!("{}.{}.{}{}", normalized[0], normalized[1], normalized[2], &tag[end..])).ok()
+    semver::Version::parse(&format!(
+        "{}.{}.{}{}",
+        normalized[0],
+        normalized[1],
+        normalized[2],
+        &tag[end..]
+    ))
+    .ok()
 }
 
 enum Chunk<'a> {
@@ -61,10 +75,17 @@ fn chunks(mut s: &[u8]) -> impl Iterator<Item = Chunk<'_>> {
             return None;
         }
         let digit = s[0].is_ascii_digit();
-        let end = s.iter().position(|c| c.is_ascii_digit() != digit).unwrap_or(s.len());
+        let end = s
+            .iter()
+            .position(|c| c.is_ascii_digit() != digit)
+            .unwrap_or(s.len());
         let (chunk, rest) = s.split_at(end);
         s = rest;
-        Some(if digit { Chunk::Num(chunk) } else { Chunk::Str(chunk) })
+        Some(if digit {
+            Chunk::Num(chunk)
+        } else {
+            Chunk::Str(chunk)
+        })
     })
 }
 
@@ -159,11 +180,27 @@ mod tests {
     #[test]
     fn comparison_is_transitive_and_equality_is_consistent() {
         let versions = [
-            "1.0.0", "v1.0.0", "V1.0.0+build.1", "1.0.0-rc.1",
-            "1.0.0-alpha.2", "1.0.0-alpha.10", "1.0.0-alpha.beta",
-            "1.0.0-alpha-beta", "1.0.0-rc.01", "1.0", "v1.0",
-            "b999", "b1234", "2024.06.2", "2024.6.12", "2024-06-02",
-            "2024-06-12", "1.02.003", "1.2.3", "1.2.3+other", "",
+            "1.0.0",
+            "v1.0.0",
+            "V1.0.0+build.1",
+            "1.0.0-rc.1",
+            "1.0.0-alpha.2",
+            "1.0.0-alpha.10",
+            "1.0.0-alpha.beta",
+            "1.0.0-alpha-beta",
+            "1.0.0-rc.01",
+            "1.0",
+            "v1.0",
+            "b999",
+            "b1234",
+            "2024.06.2",
+            "2024.6.12",
+            "2024-06-02",
+            "2024-06-12",
+            "1.02.003",
+            "1.2.3",
+            "1.2.3+other",
+            "",
         ];
         for a in versions {
             for b in versions {

@@ -81,7 +81,10 @@ async fn preserves_numeric_tag_prefixes() {
         install_dir: None,
         build: crate_build_cfg(),
     };
-    let rels = SourceBuild.check(&app(cfg), &net::build_client().unwrap()).await.unwrap();
+    let rels = SourceBuild
+        .check(&app(cfg), &net::build_client().unwrap())
+        .await
+        .unwrap();
     let mut versions: Vec<&str> = rels.iter().map(|r| r.version.as_str()).collect();
     versions.sort_unstable();
     assert_eq!(versions, vec!["V2.3.4", "v1.2.3"]);
@@ -105,9 +108,15 @@ async fn github_releases_obey_the_same_ref_filter() {
     versions.sort_unstable();
     assert_eq!(versions, vec!["b1000", "b2000"]);
 
-    let cfg = SourceBuildCfg { ref_regex: r"^refs/tags/v2\.1\.0$".into(), ..cfg };
+    let cfg = SourceBuildCfg {
+        ref_regex: r"^refs/tags/v2\.1\.0$".into(),
+        ..cfg
+    };
     let rels = SourceBuild.check(&app(cfg), &http).await.unwrap();
-    assert_eq!(rels.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["v2.1.0"]);
+    assert_eq!(
+        rels.iter().map(|r| r.version.as_str()).collect::<Vec<_>>(),
+        vec!["v2.1.0"]
+    );
 }
 
 #[tokio::test]

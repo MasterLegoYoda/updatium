@@ -517,7 +517,10 @@ impl InstallCfg {
     /// builtins); handed to external installer plugins verbatim.
     pub fn extra_table(&self) -> serde_json::Value {
         serde_json::Value::Object(
-            self.extra.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            self.extra
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         )
     }
 }
@@ -894,15 +897,18 @@ impl AppFile {
         let post_install_check_cmd =
             opt_field::<Vec<String>>(&mut table, "post_install_check_cmd", path_for_errors)?;
         if post_install_check_cmd.as_ref().is_some_and(|cmd| {
-            cmd.first().is_none_or(|executable| executable.trim().is_empty())
+            cmd.first()
+                .is_none_or(|executable| executable.trim().is_empty())
         }) {
             bail!("{path_for_errors}: post_install_check_cmd must contain a nonempty executable");
         }
         let install =
             opt_field::<InstallCfg>(&mut table, "install", path_for_errors)?.unwrap_or_default();
-        let policy = opt_field::<UpdatePolicy>(&mut table, "policy", path_for_errors)?
-            .unwrap_or_default();
-        policy.validate(&provider).map_err(|e| anyhow::anyhow!("{path_for_errors}: invalid policy: {e}"))?;
+        let policy =
+            opt_field::<UpdatePolicy>(&mut table, "policy", path_for_errors)?.unwrap_or_default();
+        policy
+            .validate(&provider)
+            .map_err(|e| anyhow::anyhow!("{path_for_errors}: invalid policy: {e}"))?;
 
         // Pass 2: everything left belongs to the provider-specific struct
         // (or the external plugin), which enforces its own unknown-field denial.
@@ -929,7 +935,9 @@ impl AppFile {
                 "docker-registry",
             )?),
             "apt" => SourceKind::Apt(deserialize_strict(&rest, path_for_errors, "apt")?),
-            "flatpak" => SourceKind::Flatpak(deserialize_strict(&rest, path_for_errors, "flatpak")?),
+            "flatpak" => {
+                SourceKind::Flatpak(deserialize_strict(&rest, path_for_errors, "flatpak")?)
+            }
             other if other.starts_with("external:") => SourceKind::External {
                 id: other["external:".len()..].to_string(),
                 raw: rest,
@@ -1156,10 +1164,16 @@ mod tests {
         } else {
             panic!("expected external provider");
         }
-        for cmd in [serde_json::json!([]), serde_json::json!([""]), serde_json::json!(["  "])] {
+        for cmd in [
+            serde_json::json!([]),
+            serde_json::json!([""]),
+            serde_json::json!(["  "]),
+        ] {
             let mut value = base.clone();
             value["post_install_check_cmd"] = cmd;
-            let err = AppFile::parse_value(value, "x.json").unwrap_err().to_string();
+            let err = AppFile::parse_value(value, "x.json")
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("post_install_check_cmd") && err.contains("x.json"));
         }
     }
@@ -1320,7 +1334,13 @@ mod tests {
         let app = AppFile::parse(&t, "apps.d/tool.toml").unwrap();
         assert_eq!(
             app.install.install_cmd.as_deref(),
-            Some(&["dpkg".to_string(), "-i".to_string(), "{download}".to_string()][..])
+            Some(
+                &[
+                    "dpkg".to_string(),
+                    "-i".to_string(),
+                    "{download}".to_string()
+                ][..]
+            )
         );
         assert_eq!(app.install.timeout_secs, Some(120));
     }
@@ -1353,7 +1373,9 @@ mod tests {
             type = "appimage"
             install_cmd = ["true"]
         "#;
-        let err = AppFile::parse(t, "apps.d/tool.toml").unwrap_err().to_string();
+        let err = AppFile::parse(t, "apps.d/tool.toml")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("install_cmd"), "{err}");
         assert!(err.contains("type = \"deb\""), "{err}");
     }
@@ -1368,7 +1390,9 @@ mod tests {
             type = "appimage"
             dest = "/opt/tool"
         "#;
-        let err = AppFile::parse(t, "apps.d/tool.toml").unwrap_err().to_string();
+        let err = AppFile::parse(t, "apps.d/tool.toml")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("dest"), "{err}");
         assert!(err.contains("only allowed"), "{err}");
     }
@@ -1389,10 +1413,7 @@ mod tests {
         let app = AppFile::parse(t, "apps.d/tool.toml").unwrap();
         assert_eq!(app.install.kind.key(), "external:copytool");
         assert_eq!(app.install.extra.len(), 2);
-        assert_eq!(
-            app.install.extra["dest"].as_str(),
-            Some("/opt/tool")
-        );
+        assert_eq!(app.install.extra["dest"].as_str(), Some("/opt/tool"));
         assert_eq!(app.install.extra["mode"].as_i64(), Some(493));
         // extra_table round-trips the same content.
         match app.install.extra_table() {
@@ -1443,10 +1464,7 @@ install:
         assert_eq!(app_yaml.provider, "github-releases");
         assert_eq!(app_yaml.enabled, true);
         assert_eq!(app_yaml.digest_policy, DigestPolicy::Prefer);
-        assert_eq!(
-            app_yaml.install.kind,
-            InstallType::Appimage
-        );
+        assert_eq!(app_yaml.install.kind, InstallType::Appimage);
 
         let json = r#"{
             "id": "freecad",
@@ -1460,10 +1478,7 @@ install:
         assert_eq!(app_json.id, "freecad");
         assert_eq!(app_json.provider, "github-releases");
         match (&app_json.source_kind, &app_yaml.source_kind) {
-            (
-                SourceKind::GithubReleases(a),
-                SourceKind::GithubReleases(b),
-            ) => {
+            (SourceKind::GithubReleases(a), SourceKind::GithubReleases(b)) => {
                 assert_eq!(a.repo, b.repo);
                 assert_eq!(a.tag_regex, b.tag_regex);
                 assert_eq!(a.asset_regex, b.asset_regex);
@@ -1474,8 +1489,7 @@ install:
 
     #[test]
     fn unknown_app_extension_rejected() {
-        let err = AppFile::parse(GH_OK, "apps.d/freecad.ini")
-            .unwrap_err();
+        let err = AppFile::parse(GH_OK, "apps.d/freecad.ini").unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("unsupported config extension"), "{msg}");
         assert!(msg.contains(".toml"), "{msg}");

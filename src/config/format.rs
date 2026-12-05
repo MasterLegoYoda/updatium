@@ -178,10 +178,22 @@ link_bins = ["llama-cli"]
 
     #[test]
     fn from_extension_cases() {
-        assert_eq!(ConfigFormat::from_extension("toml"), Some(ConfigFormat::Toml));
-        assert_eq!(ConfigFormat::from_extension("yaml"), Some(ConfigFormat::Yaml));
-        assert_eq!(ConfigFormat::from_extension("yml"), Some(ConfigFormat::Yaml));
-        assert_eq!(ConfigFormat::from_extension("json"), Some(ConfigFormat::Json));
+        assert_eq!(
+            ConfigFormat::from_extension("toml"),
+            Some(ConfigFormat::Toml)
+        );
+        assert_eq!(
+            ConfigFormat::from_extension("yaml"),
+            Some(ConfigFormat::Yaml)
+        );
+        assert_eq!(
+            ConfigFormat::from_extension("yml"),
+            Some(ConfigFormat::Yaml)
+        );
+        assert_eq!(
+            ConfigFormat::from_extension("json"),
+            Some(ConfigFormat::Json)
+        );
         assert_eq!(ConfigFormat::from_extension("ini"), None);
     }
 }

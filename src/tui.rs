@@ -38,39 +38,42 @@ async fn frame_rows(engine: &Engine) -> Vec<UiRow> {
     let apps = config::load_apps(&engine.home_paths().apps_d()).unwrap_or_default();
     let mut rows = Vec::with_capacity(apps.len());
     for app in apps {
-            let installed = engine.installed_info(&app).await;
-            let latest_result = engine.latest_known_pub(&app.id);
-            let latest_error = latest_result.as_ref().err().map(|error| format!("{error:#}"));
-            let latest = latest_result.ok().flatten();
-            let status = if !app.enabled {
-                Status::Disabled
-            } else if let Ok(Some(version)) = engine.pending_update(&app.id) {
-                Status::Error(format!("update to {version} incomplete or running"))
-            } else if engine.is_pending_approval(&app.id).unwrap_or(false) {
-                Status::NeedsApproval
-            } else if let Some(diagnostic) = &installed.diagnostic {
-                Status::Error(diagnostic.clone())
-            } else if let Some(error) = latest_error {
-                Status::Error(error)
-            } else {
-                status_from_versions(&app, installed.version.as_deref(), latest.as_deref())
-            };
-            let (config_path, config_issue) = match app_config_path_in(engine, &app.id) {
-                Ok(path) => (Some(path), None),
-                Err(err) => (None, Some(format!("{err:#}"))),
-            };
-            rows.push(UiRow {
-                app: app.id,
-                provider: app.provider,
-                enabled: app.enabled,
-                installed: installed.version,
-                installed_source: installed.source,
-                installed_diagnostic: installed.diagnostic,
-                latest,
-                status,
-                config_path,
-                config_issue,
-            });
+        let installed = engine.installed_info(&app).await;
+        let latest_result = engine.latest_known_pub(&app.id);
+        let latest_error = latest_result
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}"));
+        let latest = latest_result.ok().flatten();
+        let status = if !app.enabled {
+            Status::Disabled
+        } else if let Ok(Some(version)) = engine.pending_update(&app.id) {
+            Status::Error(format!("update to {version} incomplete or running"))
+        } else if engine.is_pending_approval(&app.id).unwrap_or(false) {
+            Status::NeedsApproval
+        } else if let Some(diagnostic) = &installed.diagnostic {
+            Status::Error(diagnostic.clone())
+        } else if let Some(error) = latest_error {
+            Status::Error(error)
+        } else {
+            status_from_versions(&app, installed.version.as_deref(), latest.as_deref())
+        };
+        let (config_path, config_issue) = match app_config_path_in(engine, &app.id) {
+            Ok(path) => (Some(path), None),
+            Err(err) => (None, Some(format!("{err:#}"))),
+        };
+        rows.push(UiRow {
+            app: app.id,
+            provider: app.provider,
+            enabled: app.enabled,
+            installed: installed.version,
+            installed_source: installed.source,
+            installed_diagnostic: installed.diagnostic,
+            latest,
+            status,
+            config_path,
+            config_issue,
+        });
     }
     rows
 }
@@ -114,7 +117,11 @@ async fn render_db_frame(engine: &Engine) -> String {
     output
 }
 
-fn status_from_versions(app: &config::AppFile, installed: Option<&str>, latest: Option<&str>) -> Status {
+fn status_from_versions(
+    app: &config::AppFile,
+    installed: Option<&str>,
+    latest: Option<&str>,
+) -> Status {
     let status = version_status(app, installed, latest);
     if matches!(status, Status::UpdateAvailable | Status::NeverChecked) {
         if let Some(version) = latest {
@@ -131,9 +138,13 @@ fn status_from_versions(app: &config::AppFile, installed: Option<&str>, latest: 
 fn version_status(app: &config::AppFile, installed: Option<&str>, latest: Option<&str>) -> Status {
     match (installed, latest) {
         (Some(installed), Some(latest)) => {
-            if let Err(error) = crate::engine::ensure_same_version_class(&app.source_kind, latest, installed) {
+            if let Err(error) =
+                crate::engine::ensure_same_version_class(&app.source_kind, latest, installed)
+            {
                 Status::Error(error.to_string())
-            } else if crate::engine::compare_app_versions(&app.source_kind, latest, installed) == std::cmp::Ordering::Greater {
+            } else if crate::engine::compare_app_versions(&app.source_kind, latest, installed)
+                == std::cmp::Ordering::Greater
+            {
                 Status::UpdateAvailable
             } else {
                 Status::Ok
@@ -251,9 +262,9 @@ fn interactive(home: Option<&Path>) -> Result<()> {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Err(error)) => Err(error),
-        (Err(error), Err(restore)) => Err(error.context(format!(
-            "terminal restoration also failed: {restore:#}"
-        ))),
+        (Err(error), Err(restore)) => {
+            Err(error.context(format!("terminal restoration also failed: {restore:#}")))
+        }
     }
 }
 
@@ -355,9 +366,8 @@ fn worker_loop(home: Option<PathBuf>, cmd_rx: mpsc::Receiver<Cmd>, msg_tx: mpsc:
                         let _ = msg_tx.send(UiMsg::Plugins(items));
                     }
                     Err(error) => {
-                        let _ = msg_tx.send(UiMsg::Activity(format!(
-                            "plugin catalog failed: {error:#}"
-                        )));
+                        let _ = msg_tx
+                            .send(UiMsg::Activity(format!("plugin catalog failed: {error:#}")));
                     }
                 }
                 let _ = msg_tx.send(UiMsg::Finished);
@@ -377,9 +387,14 @@ fn worker_loop(home: Option<PathBuf>, cmd_rx: mpsc::Receiver<Cmd>, msg_tx: mpsc:
                 let _ = msg_tx.send(UiMsg::Activity(text));
                 let _ = msg_tx.send(UiMsg::Finished);
             }
-            Cmd::Scaffold { id, provider, format } => {
-                let result = crate::cli::create_app_scaffold(home.as_deref(), &id, &provider, format)
-                    .map_err(|error| format!("{error:#}"));
+            Cmd::Scaffold {
+                id,
+                provider,
+                format,
+            } => {
+                let result =
+                    crate::cli::create_app_scaffold(home.as_deref(), &id, &provider, format)
+                        .map_err(|error| format!("{error:#}"));
                 let _ = msg_tx.send(UiMsg::Scaffold(result));
                 let _ = msg_tx.send(UiMsg::Finished);
             }
@@ -449,7 +464,11 @@ fn update_result(id: &str, result: Result<crate::engine::UpdateReport>) -> Strin
             if let Some(error) = report.failed {
                 format!("{} update failed: {error}", report.app)
             } else if !report.integration_failures.is_empty() {
-                format!("{} installed; integration failed: {}", report.app, report.integration_failures.join("; "))
+                format!(
+                    "{} installed; integration failed: {}",
+                    report.app,
+                    report.integration_failures.join("; ")
+                )
             } else if report.track_only {
                 format!("{} observed update (track-only; not installed)", report.app)
             } else if report.installed {
@@ -486,8 +505,13 @@ fn worker_refresh(
             let mut rows = Vec::with_capacity(apps.len());
             let mut row_error = None;
             for app in apps {
-                let (installed, installed_source, installed_diagnostic) = match reports.get(&app.id) {
-                    Some(report) => (report.installed.clone(), report.installed_source, report.installed_diagnostic.clone()),
+                let (installed, installed_source, installed_diagnostic) = match reports.get(&app.id)
+                {
+                    Some(report) => (
+                        report.installed.clone(),
+                        report.installed_source,
+                        report.installed_diagnostic.clone(),
+                    ),
                     None => {
                         let info = runtime.block_on(engine.installed_info(&app));
                         (info.version, info.source, info.diagnostic)
@@ -547,7 +571,10 @@ fn worker_refresh(
             if let Some(error) = check_error {
                 let _ = msg_tx.send(UiMsg::Activity(format!("check refresh failed: {error}")));
             } else {
-                let _ = msg_tx.send(UiMsg::Activity(format!("refreshed {} configured app(s)", rows.len())));
+                let _ = msg_tx.send(UiMsg::Activity(format!(
+                    "refreshed {} configured app(s)",
+                    rows.len()
+                )));
             }
             let _ = msg_tx.send(UiMsg::Rows(rows));
         }
@@ -718,7 +745,8 @@ impl UiState {
 
     fn replace_rows(&mut self, rows: Vec<UiRow>) {
         self.rows = rows;
-        self.marked.retain(|id| self.rows.iter().any(|row| &row.app == id));
+        self.marked
+            .retain(|id| self.rows.iter().any(|row| &row.app == id));
     }
 
     fn confirm_marked_update(&mut self) {
@@ -726,7 +754,9 @@ impl UiState {
             self.push_activity("selected update: no marked apps".into());
         } else {
             self.confirmation_scroll = 0;
-            self.confirmation = Some(Confirmation::SelectedUpdate(self.marked.iter().cloned().collect()));
+            self.confirmation = Some(Confirmation::SelectedUpdate(
+                self.marked.iter().cloned().collect(),
+            ));
         }
     }
 
@@ -813,7 +843,8 @@ fn drive_ui(
                     let old_id = ui.selected_id(&visible_before);
                     ui.replace_rows(rows);
                     let visible_after = ui.keep_selection(old_id.clone());
-                    let selection_changed = old_id.as_ref() != ui.selected_id(&visible_after).as_ref();
+                    let selection_changed =
+                        old_id.as_ref() != ui.selected_id(&visible_after).as_ref();
                     if ui.show_detail && selection_changed {
                         request_events(&mut ui, &visible_after, &cmd_tx);
                     }
@@ -835,10 +866,14 @@ fn drive_ui(
                 Ok(UiMsg::Scaffold(result)) => match result {
                     Ok(path) => {
                         ui.push_activity(format!("created {}; opening $EDITOR…", path.display()));
-                        let editor = with_suspended_terminal(terminal, || crate::cli::edit_config(&path));
+                        let editor =
+                            with_suspended_terminal(terminal, || crate::cli::edit_config(&path));
                         match editor {
                             Ok(()) => ui.push_activity(format!("edited {}", path.display())),
-                            Err(error) => ui.push_activity(format!("scaffold saved at {}; editor failed: {error:#}", path.display())),
+                            Err(error) => ui.push_activity(format!(
+                                "scaffold saved at {}; editor failed: {error:#}",
+                                path.display()
+                            )),
                         }
                         send_command(&mut ui, &cmd_tx, Cmd::Refresh);
                     }
@@ -895,8 +930,12 @@ fn handle_key(
                 ui.confirmation = None;
                 ui.confirmation_scroll = 0;
             }
-            KeyCode::Down | KeyCode::Char('j') => ui.confirmation_scroll = ui.confirmation_scroll.saturating_add(1),
-            KeyCode::Up | KeyCode::Char('k') => ui.confirmation_scroll = ui.confirmation_scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                ui.confirmation_scroll = ui.confirmation_scroll.saturating_add(1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                ui.confirmation_scroll = ui.confirmation_scroll.saturating_sub(1)
+            }
             _ => {}
         }
         return Ok(false);
@@ -1009,9 +1048,8 @@ fn handle_key(
                 match app_config_path(home, &id) {
                     Ok(path) => {
                         ui.push_activity(format!("opening {} in $EDITOR…", path.display()));
-                        let result = with_suspended_terminal(terminal, || {
-                            crate::cli::edit_config(&path)
-                        });
+                        let result =
+                            with_suspended_terminal(terminal, || crate::cli::edit_config(&path));
                         match result {
                             Ok(()) => ui.push_activity(format!("edited {}", path.display())),
                             Err(error) => ui.push_activity(format!("editor failed: {error:#}")),
@@ -1024,7 +1062,10 @@ fn handle_key(
         }
         KeyCode::Char('n') => {
             let providers = provider_choices(&ui.plugins);
-            let provider = providers.first().cloned().unwrap_or_else(|| "github-releases".into());
+            let provider = providers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "github-releases".into());
             ui.form = Some(NewAppForm {
                 id: String::new(),
                 provider,
@@ -1074,11 +1115,7 @@ fn provider_choices(plugins: &[PluginRow]) -> Vec<String> {
         .collect()
 }
 
-fn handle_form_key(
-    key: KeyEvent,
-    ui: &mut UiState,
-    tx: &mpsc::Sender<Cmd>,
-) -> Result<()> {
+fn handle_form_key(key: KeyEvent, ui: &mut UiState, tx: &mpsc::Sender<Cmd>) -> Result<()> {
     if key.code == KeyCode::Esc {
         ui.screen = Screen::Dashboard;
         ui.form = None;
@@ -1107,7 +1144,8 @@ fn handle_form_key(
             }
         }
         KeyCode::Left | KeyCode::Up | KeyCode::Right | KeyCode::Down if form.field == 2 => {
-            form.format = cycle_format(form.format, matches!(key.code, KeyCode::Left | KeyCode::Up));
+            form.format =
+                cycle_format(form.format, matches!(key.code, KeyCode::Left | KeyCode::Up));
         }
         KeyCode::Backspace if form.field == 0 => {
             form.id.pop();
@@ -1124,17 +1162,22 @@ fn handle_form_key(
             ui.screen = Screen::Dashboard;
             ui.form = None;
             ui.push_activity(format!("creating scaffold for {id}…"));
-            send_command(ui, tx, Cmd::Scaffold { id, provider, format });
+            send_command(
+                ui,
+                tx,
+                Cmd::Scaffold {
+                    id,
+                    provider,
+                    format,
+                },
+            );
         }
         _ => {}
     }
     Ok(())
 }
 
-fn cycle_format(
-    format: crate::cli::ScaffoldFormat,
-    backwards: bool,
-) -> crate::cli::ScaffoldFormat {
+fn cycle_format(format: crate::cli::ScaffoldFormat, backwards: bool) -> crate::cli::ScaffoldFormat {
     use crate::cli::ScaffoldFormat::{Json, Toml, Yaml};
     match (format, backwards) {
         (Toml, false) | (Json, true) => Yaml,
@@ -1157,8 +1200,14 @@ fn confirm_action(ui: &mut UiState, home: Option<&Path>, tx: &mpsc::Sender<Cmd>)
             }
         }
         Confirmation::SelectedUpdate(ids) => {
-            if ids.iter().any(|id| !ui.rows.iter().any(|row| &row.app == id && row.enabled)) {
-                ui.push_activity("selected update cancelled: an app was removed or disabled; review selection".into());
+            if ids
+                .iter()
+                .any(|id| !ui.rows.iter().any(|row| &row.app == id && row.enabled))
+            {
+                ui.push_activity(
+                    "selected update cancelled: an app was removed or disabled; review selection"
+                        .into(),
+                );
             } else {
                 send_command(ui, tx, Cmd::UpdateMany(ids));
             }
@@ -1166,7 +1215,11 @@ fn confirm_action(ui: &mut UiState, home: Option<&Path>, tx: &mpsc::Sender<Cmd>)
         Confirmation::Approve(id) => send_command(ui, tx, Cmd::Approve(id)),
         Confirmation::DeleteConfig { id, path } => {
             match app_config_path(home, &id).and_then(|current| {
-                anyhow::ensure!(current == path, "config file identity changed; refusing to delete {}", path.display());
+                anyhow::ensure!(
+                    current == path,
+                    "config file identity changed; refusing to delete {}",
+                    path.display()
+                );
                 Ok(current)
             }) {
                 Ok(path) => match std::fs::remove_file(&path)
@@ -1215,18 +1268,20 @@ fn with_suspended_terminal<T>(
         restore_error = Some(anyhow::Error::from(error).context("restoring raw mode"));
     }
     if let Err(error) = restore_screen {
-        restore_error.get_or_insert_with(|| anyhow::Error::from(error).context("restoring TUI screen"));
+        restore_error
+            .get_or_insert_with(|| anyhow::Error::from(error).context("restoring TUI screen"));
     }
     if let Err(error) = clear {
-        restore_error.get_or_insert_with(|| anyhow::Error::from(error).context("clearing restored TUI"));
+        restore_error
+            .get_or_insert_with(|| anyhow::Error::from(error).context("clearing restored TUI"));
     }
     match (operation, restore_error) {
         (Ok(value), None) => Ok(value),
         (Err(error), None) => Err(error),
         (Ok(_), Some(error)) => Err(error),
-        (Err(error), Some(restore)) => Err(error.context(format!(
-            "terminal restoration also failed: {restore:#}"
-        ))),
+        (Err(error), Some(restore)) => {
+            Err(error.context(format!("terminal restoration also failed: {restore:#}")))
+        }
     }
 }
 
@@ -1265,11 +1320,14 @@ fn draw_dashboard(f: &mut Frame, ui: &UiState, visible: &[usize]) {
     let title = Line::from(vec![
         Span::styled(
             " updatium ",
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
             "apps {}   marked {}   updates {updates}   approvals {approvals}   errors {errors}   disabled {disabled}",
-            ui.rows.len(), ui.marked.len()
+            ui.rows.len(),
+            ui.marked.len()
         )),
         if ui.busy > 0 {
             Span::styled("   ⟳ working", Style::default().fg(Color::Yellow))
@@ -1309,7 +1367,10 @@ fn draw_dashboard(f: &mut Frame, ui: &UiState, visible: &[usize]) {
             Screen::NewApp => "[Tab] field  arrows choose  [Enter] create/edit  [Esc] cancel",
         }
     };
-    f.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::Gray)), areas[3]);
+    f.render_widget(
+        Paragraph::new(footer).style(Style::default().fg(Color::Gray)),
+        areas[3],
+    );
     if let Some(confirmation) = ui.confirmation.as_ref() {
         draw_confirmation(f, confirmation, ui.confirmation_scroll);
     }
@@ -1329,7 +1390,8 @@ fn draw_app_screen(f: &mut Frame, area: Rect, ui: &UiState, visible: &[usize]) {
             f,
             detail_area,
             ui.selected_id(visible).as_deref(),
-            ui.rows.get(visible.get(ui.selected).copied().unwrap_or(usize::MAX)),
+            ui.rows
+                .get(visible.get(ui.selected).copied().unwrap_or(usize::MAX)),
             ui.detail.as_ref(),
         );
     }
@@ -1370,9 +1432,20 @@ fn draw_app_screen(f: &mut Frame, area: Rect, ui: &UiState, visible: &[usize]) {
                 Style::default()
             };
             Row::new([
-                Cell::from(format!("{} {}", if ui.marked.contains(&row.app) { "[x]" } else { "[ ]" }, row.app)),
+                Cell::from(format!(
+                    "{} {}",
+                    if ui.marked.contains(&row.app) {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    },
+                    row.app
+                )),
                 Cell::from(row.provider.clone()),
-                Cell::from(crate::cli::format_installed(row.installed.as_deref(), row.installed_source)),
+                Cell::from(crate::cli::format_installed(
+                    row.installed.as_deref(),
+                    row.installed_source,
+                )),
                 Cell::from(row.latest.as_deref().unwrap_or("—").to_string()),
                 Cell::from(label).style(status_style(&row.status)),
             ])
@@ -1449,14 +1522,22 @@ fn render_detail(
         }
         lines.push(Line::from(format!(
             "config: {}",
-            row.config_path
-                .as_ref()
-                .map_or_else(|| row.config_issue.as_deref().unwrap_or("unresolved").to_string(), |path| path.display().to_string())
+            row.config_path.as_ref().map_or_else(
+                || row
+                    .config_issue
+                    .as_deref()
+                    .unwrap_or("unresolved")
+                    .to_string(),
+                |path| path.display().to_string()
+            )
         )));
     }
     match detail {
         Some((id, events)) if Some(id.as_str()) == selected && events.is_empty() => {
-            lines.push(Line::styled("recent history: no events", Style::default().fg(Color::Gray)));
+            lines.push(Line::styled(
+                "recent history: no events",
+                Style::default().fg(Color::Gray),
+            ));
         }
         Some((id, events)) if Some(id.as_str()) == selected => {
             lines.push(Line::styled(
@@ -1476,27 +1557,46 @@ fn render_detail(
         _ => lines.push(Line::from("loading selected app history…")),
     }
     f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title("selected app / history")),
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("selected app / history"),
+        ),
         area,
     );
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
     let lines = vec![
-        Line::styled("Dashboard keys", Style::default().add_modifier(Modifier::BOLD)),
+        Line::styled(
+            "Dashboard keys",
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
         Line::from("j/k, arrows: move; PageUp/PageDown: move by page"),
-        Line::from("r: refresh; /: search ID/provider; f: cycle All, Updates, Approvals, Errors, Disabled"),
-        Line::from("d: toggle selected app history; u: confirm selected update; U: confirm eligible bulk updates"),
-        Line::from("Space: toggle mark; s: update marked apps; c: clear marks (including hidden apps)"),
-        Line::from("Marks survive filters and refresh; removed apps are unmarked. Commands may update dependencies."),
-        Line::from("a: confirm approval; e: edit config in $EDITOR; n: new app form; x: delete config only"),
+        Line::from(
+            "r: refresh; /: search ID/provider; f: cycle All, Updates, Approvals, Errors, Disabled",
+        ),
+        Line::from(
+            "d: toggle selected app history; u: confirm selected update; U: confirm eligible bulk updates",
+        ),
+        Line::from(
+            "Space: toggle mark; s: update marked apps; c: clear marks (including hidden apps)",
+        ),
+        Line::from(
+            "Marks survive filters and refresh; removed apps are unmarked. Commands may update dependencies.",
+        ),
+        Line::from(
+            "a: confirm approval; e: edit config in $EDITOR; n: new app form; x: delete config only",
+        ),
         Line::from("g: write desktop entry; G: confirm desktop-entry removal; p: plugin catalog"),
         Line::from("F1: help; q or Ctrl-C: quit; confirmations use y, n, or Esc"),
         Line::from("Search: printable characters, Backspace, Enter applies, Esc cancels"),
-        Line::from("New app: Tab selects field, arrows cycle provider/format, Enter creates and opens editor"),
-        Line::from("App removal retains installed files, desktop entries, and database history/state"),
+        Line::from(
+            "New app: Tab selects field, arrows cycle provider/format, Enter creates and opens editor",
+        ),
+        Line::from(
+            "App removal retains installed files, desktop entries, and database history/state",
+        ),
     ];
     f.render_widget(
         Paragraph::new(lines)
@@ -1519,10 +1619,18 @@ fn draw_plugins(f: &mut Frame, area: Rect, plugins: &[PluginRow]) {
     f.render_widget(
         Table::new(
             rows,
-            [Constraint::Percentage(22), Constraint::Percentage(30), Constraint::Percentage(48)],
+            [
+                Constraint::Percentage(22),
+                Constraint::Percentage(30),
+                Constraint::Percentage(48),
+            ],
         )
         .header(header)
-        .block(Block::default().borders(Borders::ALL).title("provider / installer catalog")),
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("provider / installer catalog"),
+        ),
         area,
     );
 }
@@ -1534,7 +1642,14 @@ fn draw_form(f: &mut Frame, area: Rect, ui: &UiState) {
     let providers = provider_choices(&ui.plugins);
     let fields = [
         format!("App ID: {}", form.id),
-        format!("Provider: {}", if form.provider.is_empty() { "(loading catalog)" } else { &form.provider }),
+        format!(
+            "Provider: {}",
+            if form.provider.is_empty() {
+                "(loading catalog)"
+            } else {
+                &form.provider
+            }
+        ),
         format!("Format: {}", format_label(form.format)),
     ];
     let mut lines = vec![Line::styled(
@@ -1543,14 +1658,21 @@ fn draw_form(f: &mut Frame, area: Rect, ui: &UiState) {
     )];
     for (index, field) in fields.into_iter().enumerate() {
         let style = if index == form.field {
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
         lines.push(Line::styled(field, style));
     }
-    lines.push(Line::from(format!("available provider choices: {}", providers.join(", "))));
-    lines.push(Line::from("Format choices: TOML, YAML, JSON (default TOML)"));
+    lines.push(Line::from(format!(
+        "available provider choices: {}",
+        providers.join(", ")
+    )));
+    lines.push(Line::from(
+        "Format choices: TOML, YAML, JSON (default TOML)",
+    ));
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: true })
@@ -1570,48 +1692,84 @@ fn format_label(format: crate::cli::ScaffoldFormat) -> &'static str {
 fn draw_confirmation(f: &mut Frame, confirmation: &Confirmation, scroll: u16) {
     let lines = match confirmation {
         Confirmation::Update(id) => vec![
-            Line::styled("Confirm selected app update", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Line::styled(
+                "Confirm selected app update",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Line::from(format!("app: {id}")),
             Line::from("Engine default update options will be used."),
             Line::from("[y] proceed   [n/Esc] cancel"),
         ],
         Confirmation::BulkUpdate(ids) => vec![
-            Line::styled("Confirm bulk update", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Line::from(format!("{} enabled update-available app(s) will be processed in ID order.", ids.len())),
-            Line::from(if ids.is_empty() { "No eligible apps.".into() } else { ids.join(", ") }),
+            Line::styled(
+                "Confirm bulk update",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from(format!(
+                "{} enabled update-available app(s) will be processed in ID order.",
+                ids.len()
+            )),
+            Line::from(if ids.is_empty() {
+                "No eligible apps.".into()
+            } else {
+                ids.join(", ")
+            }),
             Line::from("[y] proceed   [n/Esc] cancel"),
         ],
         Confirmation::SelectedUpdate(ids) => {
             let mut lines = vec![
-                Line::styled("Confirm marked app updates", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                Line::styled(
+                    "Confirm marked app updates",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
                 Line::from("Commands may update dependencies or other packages."),
                 Line::from("[y] proceed   [n/Esc] cancel   [j/k] scroll"),
                 Line::from(format!("{} marked app(s), in ID order:", ids.len())),
             ];
             lines.extend(ids.iter().map(|id| Line::from(id.as_str())));
             lines
-        },
+        }
         Confirmation::Approve(id) => vec![
-            Line::styled("Approve changed build scripts", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Line::styled(
+                "Approve changed build scripts",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Line::from(format!("app: {id}")),
             Line::from("The recorded hash will be recomputed from the current checkout."),
             Line::from("[y] approve   [n/Esc] cancel"),
         ],
         Confirmation::DeleteConfig { id, path } => vec![
-            Line::styled("Confirm config-only deletion", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+            Line::styled(
+                "Confirm config-only deletion",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
             Line::from(format!("app: {id}")),
             Line::from(format!("config: {}", path.display())),
             Line::from("Installed files, desktop entry, and database history/state are retained."),
             Line::from("[y] delete config   [n/Esc] cancel"),
         ],
         Confirmation::RemoveDesktop(id) => vec![
-            Line::styled("Confirm desktop-entry removal", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Line::styled(
+                "Confirm desktop-entry removal",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Line::from(format!("app: {id}")),
             Line::from("Only the app's desktop entry will be removed."),
             Line::from("[y] remove   [n/Esc] cancel"),
         ],
     };
-    let height = (lines.len().saturating_add(2).min(usize::from(u16::MAX)) as u16).min(f.area().height);
+    let height =
+        (lines.len().saturating_add(2).min(usize::from(u16::MAX)) as u16).min(f.area().height);
     let area = centered_rect(75, height, f.area());
     f.render_widget(ratatui::widgets::Clear, area);
     f.render_widget(
@@ -1660,10 +1818,22 @@ mod tests {
             "id = 'demo'\nprovider = 'github-releases'\nrepo = 'owner/repo'\nasset_regex = '.*'\n[policy]\nmanual = true\n",
             "demo.toml",
         ).unwrap();
-        assert!(matches!(status_from_versions(&app, Some("1.0.0"), Some("2.0.0")), Status::Policy(_)));
-        assert!(matches!(status_from_versions(&app, None, Some("2.0.0")), Status::Policy(_)));
-        assert!(matches!(status_from_versions(&app, Some("2.0.0"), Some("2.0.0")), Status::Ok));
-        assert!(matches!(status_from_versions(&app, None, None), Status::NeverChecked));
+        assert!(matches!(
+            status_from_versions(&app, Some("1.0.0"), Some("2.0.0")),
+            Status::Policy(_)
+        ));
+        assert!(matches!(
+            status_from_versions(&app, None, Some("2.0.0")),
+            Status::Policy(_)
+        ));
+        assert!(matches!(
+            status_from_versions(&app, Some("2.0.0"), Some("2.0.0")),
+            Status::Ok
+        ));
+        assert!(matches!(
+            status_from_versions(&app, None, None),
+            Status::NeverChecked
+        ));
     }
 
     #[test]
@@ -1686,7 +1856,10 @@ mod tests {
     #[test]
     fn selection_is_retained_by_id_across_filter_changes() {
         let mut ui = UiState::default();
-        ui.rows = vec![row("alpha", "command", Status::Ok), row("beta", "command", Status::UpdateAvailable)];
+        ui.rows = vec![
+            row("alpha", "command", Status::Ok),
+            row("beta", "command", Status::UpdateAvailable),
+        ];
         let all = ui.visible();
         ui.selected = 1;
         let selected = ui.selected_id(&all);
@@ -1699,13 +1872,19 @@ mod tests {
     #[test]
     fn marked_apps_survive_filters_and_refresh_across_providers() {
         let mut ui = UiState::default();
-        ui.rows = vec![row("apt-app", "apt", Status::Ok), row("flat-app", "flatpak", Status::UpdateAvailable)];
+        ui.rows = vec![
+            row("apt-app", "apt", Status::Ok),
+            row("flat-app", "flatpak", Status::UpdateAvailable),
+        ];
         ui.toggle_mark(&ui.visible());
         ui.selected = 1;
         ui.toggle_mark(&ui.visible());
         ui.search = "flat".into();
         assert_eq!(ui.visible(), vec![1]);
-        ui.replace_rows(vec![row("flat-app", "flatpak", Status::Ok), row("apt-app", "apt", Status::Ok)]);
+        ui.replace_rows(vec![
+            row("flat-app", "flatpak", Status::Ok),
+            row("apt-app", "apt", Status::Ok),
+        ]);
         ui.confirm_marked_update();
         let (tx, rx) = mpsc::channel();
         confirm_action(&mut ui, None, &tx).unwrap();
@@ -1753,7 +1932,9 @@ mod tests {
         std::fs::write(&toml, "id = 'demo'").unwrap();
         assert_eq!(app_config_path_in_dir(dir.path(), "demo").unwrap(), toml);
         std::fs::write(dir.path().join("demo.yaml"), "id: demo").unwrap();
-        let error = app_config_path_in_dir(dir.path(), "demo").unwrap_err().to_string();
+        let error = app_config_path_in_dir(dir.path(), "demo")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("multiple config files"));
     }
 
@@ -1764,7 +1945,9 @@ mod tests {
             let mut terminal = ratatui::Terminal::new(backend).unwrap();
             let ui = UiState::default();
             let visible = ui.visible();
-            terminal.draw(|frame| draw_dashboard(frame, &ui, &visible)).unwrap();
+            terminal
+                .draw(|frame| draw_dashboard(frame, &ui, &visible))
+                .unwrap();
             let buffer = terminal.backend().buffer();
             let rendered = (0..height)
                 .flat_map(|y| (0..width).map(move |x| buffer[(x, y)].symbol()))
@@ -1773,4 +1956,3 @@ mod tests {
         }
     }
 }
-

@@ -81,8 +81,16 @@ pub fn valid_version(version: &str) -> bool {
         None => (rest, None),
     };
     upstream.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        && upstream.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~' | b'-') || (has_epoch && b == b':'))
-        && revision.is_none_or(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~')))
+        && upstream.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'+' | b'~' | b'-')
+                || (has_epoch && b == b':')
+        })
+        && revision.is_none_or(|r| {
+            !r.is_empty()
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'~'))
+        })
 }
 
 /// Compare valid Debian package versions using dpkg's version ordering.
@@ -129,8 +137,14 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
                     b = &b[1..];
                 }
             }
-            let a_end = a.iter().position(|c| !c.is_ascii_digit()).unwrap_or(a.len());
-            let b_end = b.iter().position(|c| !c.is_ascii_digit()).unwrap_or(b.len());
+            let a_end = a
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(a.len());
+            let b_end = b
+                .iter()
+                .position(|c| !c.is_ascii_digit())
+                .unwrap_or(b.len());
             let result = numeric(&a[..a_end], &b[..b_end]);
             if result != Ordering::Equal {
                 return result;
@@ -173,12 +187,18 @@ mod tests {
 
     #[test]
     fn candidate_from_real_policy_block() {
-        assert_eq!(parse_candidate(REAL_POLICY).as_deref(), Some("3.0.5-7build2"));
+        assert_eq!(
+            parse_candidate(REAL_POLICY).as_deref(),
+            Some("3.0.5-7build2")
+        );
     }
 
     #[test]
     fn candidate_none_means_no_release() {
-        assert_eq!(parse_candidate("htop:\n  Installed: (none)\n  Candidate: (none)\n"), None);
+        assert_eq!(
+            parse_candidate("htop:\n  Installed: (none)\n  Candidate: (none)\n"),
+            None
+        );
     }
 
     #[test]
@@ -188,7 +208,10 @@ mod tests {
 
     #[test]
     fn trailing_whitespace_trimmed() {
-        assert_eq!(parse_candidate("  Candidate: 1.2.3  \n").as_deref(), Some("1.2.3"));
+        assert_eq!(
+            parse_candidate("  Candidate: 1.2.3  \n").as_deref(),
+            Some("1.2.3")
+        );
     }
 
     #[test]
@@ -196,7 +219,11 @@ mod tests {
         let cases = [
             ("1:1.0", "2.0", Ordering::Greater),
             ("0002:1", "2:1", Ordering::Equal),
-            ("999999999999999999999999999999:1", "1000000000000000000000000000000:1", Ordering::Less),
+            (
+                "999999999999999999999999999999:1",
+                "1000000000000000000000000000000:1",
+                Ordering::Less,
+            ),
             ("1.0", "1.0-0", Ordering::Equal),
             ("1.0-00", "1.0", Ordering::Equal),
             ("1.0-1", "1.0-2", Ordering::Less),

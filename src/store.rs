@@ -222,7 +222,12 @@ impl Store {
     }
 
     /// Atomically record the installed version and its completion event.
-    pub fn record_install(&self, app: &str, version: &str, target: Option<(&Path, bool)>) -> Result<()> {
+    pub fn record_install(
+        &self,
+        app: &str,
+        version: &str,
+        target: Option<(&Path, bool)>,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_state(app_id, installed_version, installed_at) VALUES(?1, ?2, ?3)
@@ -232,27 +237,49 @@ impl Store {
         )?;
         if let Some((path, is_dir)) = target {
             use std::os::unix::ffi::OsStrExt;
-            tx.execute("INSERT INTO install_targets(app_id, path, is_dir) VALUES(?1, ?2, ?3)
+            tx.execute(
+                "INSERT INTO install_targets(app_id, path, is_dir) VALUES(?1, ?2, ?3)
                 ON CONFLICT(app_id) DO UPDATE SET path=excluded.path, is_dir=excluded.is_dir",
-                (app, path.as_os_str().as_bytes(), is_dir))?;
+                (app, path.as_os_str().as_bytes(), is_dir),
+            )?;
         } else {
             tx.execute("DELETE FROM install_targets WHERE app_id=?1", [app])?;
         }
-        tx.execute("INSERT INTO events(ts, app_id, kind, detail) VALUES(?1, ?2, 'install_ok', ?3)",
-            (now(), app, serde_json::json!({"version": version}).to_string()))?;
+        tx.execute(
+            "INSERT INTO events(ts, app_id, kind, detail) VALUES(?1, ?2, 'install_ok', ?3)",
+            (
+                now(),
+                app,
+                serde_json::json!({"version": version}).to_string(),
+            ),
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn install_target(&self, app: &str) -> Result<Option<(std::path::PathBuf, bool)>> {
         use std::os::unix::ffi::OsStringExt;
-        self.conn.query_row("SELECT path, is_dir FROM install_targets WHERE app_id=?1", [app], |r| {
-            let bytes: Vec<u8> = r.get(0)?;
-            Ok((std::ffi::OsString::from_vec(bytes).into(), r.get(1)?))
-        }).optional().map_err(Into::into)
+        self.conn
+            .query_row(
+                "SELECT path, is_dir FROM install_targets WHERE app_id=?1",
+                [app],
+                |r| {
+                    let bytes: Vec<u8> = r.get(0)?;
+                    Ok((std::ffi::OsString::from_vec(bytes).into(), r.get(1)?))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
     pub(crate) fn ownership_manifest(&self, app: &str) -> Result<Option<String>> {
-        self.conn.query_row("SELECT manifest FROM ownership_manifests WHERE app_id=?1", [app], |r| r.get(0)).optional().map_err(Into::into)
+        self.conn
+            .query_row(
+                "SELECT manifest FROM ownership_manifests WHERE app_id=?1",
+                [app],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub(crate) fn set_ownership_manifest(&self, app: &str, manifest: &str) -> Result<()> {
@@ -260,13 +287,17 @@ impl Store {
         Ok(())
     }
     pub(crate) fn forget_ownership(&self, app: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM ownership_manifests WHERE app_id=?1", [app])?;
+        self.conn
+            .execute("DELETE FROM ownership_manifests WHERE app_id=?1", [app])?;
         Ok(())
     }
 
     pub(crate) fn clear_installed(&self, app: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("UPDATE app_state SET installed_version=NULL, installed_at=NULL WHERE app_id=?1", [app])?;
+        tx.execute(
+            "UPDATE app_state SET installed_version=NULL, installed_at=NULL WHERE app_id=?1",
+            [app],
+        )?;
         tx.execute("DELETE FROM install_targets WHERE app_id=?1", [app])?;
         tx.execute("DELETE FROM ownership_manifests WHERE app_id=?1", [app])?;
         tx.commit()?;
@@ -274,8 +305,14 @@ impl Store {
     }
 
     pub fn pending_update(&self, app: &str) -> Result<Option<String>> {
-        self.conn.query_row("SELECT version FROM pending_updates WHERE app_id=?1", [app], |row| row.get(0))
-            .optional().map_err(Into::into)
+        self.conn
+            .query_row(
+                "SELECT version FROM pending_updates WHERE app_id=?1",
+                [app],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Every app with an interrupted or running update marker.
@@ -290,13 +327,17 @@ impl Store {
     }
 
     pub fn begin_update(&self, app: &str, version: &str) -> Result<()> {
-        self.conn.execute("INSERT INTO pending_updates(app_id, version) VALUES(?1, ?2)
-            ON CONFLICT(app_id) DO UPDATE SET version=excluded.version", (app, version))?;
+        self.conn.execute(
+            "INSERT INTO pending_updates(app_id, version) VALUES(?1, ?2)
+            ON CONFLICT(app_id) DO UPDATE SET version=excluded.version",
+            (app, version),
+        )?;
         Ok(())
     }
 
     pub fn finish_update(&self, app: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM pending_updates WHERE app_id=?1", [app])?;
+        self.conn
+            .execute("DELETE FROM pending_updates WHERE app_id=?1", [app])?;
         Ok(())
     }
 

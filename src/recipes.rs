@@ -24,18 +24,42 @@ pub struct Recipe {
 }
 
 static RIPGREP_TARGETS: &[RecipeTarget] = &[
-    RecipeTarget { architecture: "x86_64", asset_regex: r"^ripgrep-[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-musl\.tar\.gz$" },
-    RecipeTarget { architecture: "aarch64", asset_regex: r"^ripgrep-[0-9]+\.[0-9]+\.[0-9]+-aarch64-unknown-linux-gnu\.tar\.gz$" },
+    RecipeTarget {
+        architecture: "x86_64",
+        asset_regex: r"^ripgrep-[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-musl\.tar\.gz$",
+    },
+    RecipeTarget {
+        architecture: "aarch64",
+        asset_regex: r"^ripgrep-[0-9]+\.[0-9]+\.[0-9]+-aarch64-unknown-linux-gnu\.tar\.gz$",
+    },
 ];
 static FD_TARGETS: &[RecipeTarget] = &[
-    RecipeTarget { architecture: "x86_64", asset_regex: r"^fd-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-musl\.tar\.gz$" },
-    RecipeTarget { architecture: "aarch64", asset_regex: r"^fd-v[0-9]+\.[0-9]+\.[0-9]+-aarch64-unknown-linux-gnu\.tar\.gz$" },
+    RecipeTarget {
+        architecture: "x86_64",
+        asset_regex: r"^fd-v[0-9]+\.[0-9]+\.[0-9]+-x86_64-unknown-linux-musl\.tar\.gz$",
+    },
+    RecipeTarget {
+        architecture: "aarch64",
+        asset_regex: r"^fd-v[0-9]+\.[0-9]+\.[0-9]+-aarch64-unknown-linux-gnu\.tar\.gz$",
+    },
 ];
 
 /// The complete catalog. Architectures refer to Linux targets, not the host OS.
 pub static RECIPES: &[Recipe] = &[
-    Recipe { id: "ripgrep", name: "ripgrep", repo: "BurntSushi/ripgrep", targets: RIPGREP_TARGETS, executable: "rg" },
-    Recipe { id: "fd", name: "fd", repo: "sharkdp/fd", targets: FD_TARGETS, executable: "fd" },
+    Recipe {
+        id: "ripgrep",
+        name: "ripgrep",
+        repo: "BurntSushi/ripgrep",
+        targets: RIPGREP_TARGETS,
+        executable: "rg",
+    },
+    Recipe {
+        id: "fd",
+        name: "fd",
+        repo: "sharkdp/fd",
+        targets: FD_TARGETS,
+        executable: "fd",
+    },
 ];
 
 /// Look up a recipe by its stable ID.
@@ -46,7 +70,9 @@ pub fn find(id: &str) -> Option<&'static Recipe> {
 impl Recipe {
     /// Find a supported Linux architecture by its canonical Rust architecture name.
     pub fn target(&self, architecture: &str) -> Option<&RecipeTarget> {
-        self.targets.iter().find(|target| target.architecture == architecture)
+        self.targets
+            .iter()
+            .find(|target| target.architecture == architecture)
     }
 
     /// Construct a normal app definition for a target from this recipe.
@@ -56,7 +82,9 @@ impl Recipe {
     /// the configured bin directory. No installed-version probe is configured:
     /// adopting an existing installation requires a separately verified probe.
     pub fn app(&self, architecture: &str) -> anyhow::Result<Option<AppFile>> {
-        let Some(target) = self.target(architecture) else { return Ok(None) };
+        let Some(target) = self.target(architecture) else {
+            return Ok(None);
+        };
         let value = serde_json::json!({
             "id": self.id,
             "provider": "github-releases",
@@ -82,10 +110,26 @@ mod tests {
     #[test]
     fn catalog_configs_and_asset_filters() {
         let examples = [
-            ("ripgrep", "x86_64", "ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz"),
-            ("ripgrep", "aarch64", "ripgrep-14.1.1-aarch64-unknown-linux-gnu.tar.gz"),
-            ("fd", "x86_64", "fd-v10.2.0-x86_64-unknown-linux-musl.tar.gz"),
-            ("fd", "aarch64", "fd-v10.2.0-aarch64-unknown-linux-gnu.tar.gz"),
+            (
+                "ripgrep",
+                "x86_64",
+                "ripgrep-14.1.1-x86_64-unknown-linux-musl.tar.gz",
+            ),
+            (
+                "ripgrep",
+                "aarch64",
+                "ripgrep-14.1.1-aarch64-unknown-linux-gnu.tar.gz",
+            ),
+            (
+                "fd",
+                "x86_64",
+                "fd-v10.2.0-x86_64-unknown-linux-musl.tar.gz",
+            ),
+            (
+                "fd",
+                "aarch64",
+                "fd-v10.2.0-aarch64-unknown-linux-gnu.tar.gz",
+            ),
         ];
         for (id, arch, asset) in examples {
             let recipe = find(id).unwrap();
@@ -95,7 +139,9 @@ mod tests {
             assert_eq!(app.install.bin_glob, [recipe.executable]);
             assert_eq!(app.install.link_bins, [recipe.executable]);
             assert!(app.installed_version_cmd.is_none());
-            let SourceKind::GithubReleases(source) = app.source_kind else { panic!("wrong provider") };
+            let SourceKind::GithubReleases(source) = app.source_kind else {
+                panic!("wrong provider")
+            };
             assert_eq!(source.repo, recipe.repo);
             let regex = regex::Regex::new(source.asset_regex.as_ref().unwrap()).unwrap();
             assert!(regex.is_match(asset));
@@ -126,7 +172,10 @@ mod tests {
             let current = root.path().join("current");
             let publication = publish_from_staging(&staging, &app.install, &current).unwrap();
             assert_eq!(publication.published, [recipe.executable]);
-            assert_eq!(std::fs::read(current.join(recipe.executable)).unwrap(), b"binary");
+            assert_eq!(
+                std::fs::read(current.join(recipe.executable)).unwrap(),
+                b"binary"
+            );
             assert!(!current.join("README.md").exists());
         }
     }

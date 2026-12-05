@@ -182,7 +182,10 @@ impl Provider for GithubReleases {
                 out.push(Release {
                     version: tag,
                     published_at: r.published_at,
-                    release_url: r.html_url.as_ref().and_then(|value| value.as_str())
+                    release_url: r
+                        .html_url
+                        .as_ref()
+                        .and_then(|value| value.as_str())
                         .and_then(|raw| url::Url::parse(raw).ok())
                         .filter(|url| matches!(url.scheme(), "http" | "https")),
                     assets,

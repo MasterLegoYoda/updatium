@@ -64,7 +64,10 @@ async fn stub_provider_round_trips_config() {
 async fn proxy_reaches_describe_and_check() {
     let home = tempfile::tempdir().unwrap();
     let g = home_with_providers(home.path());
-    write_stub(&g.home.providers_d(), "proxy", r##"#!/bin/sh
+    write_stub(
+        &g.home.providers_d(),
+        "proxy",
+        r##"#!/bin/sh
 for key in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
   eval "value=\$$key"
   [ "$value" = "http://proxy.example:8080" ] || exit 1
@@ -75,15 +78,24 @@ case "$1" in
   check) echo '{"releases":[]}' ;;
   *) exit 3 ;;
 esac
-"##);
+"##,
+    );
     let reg = registry(&g);
     let prov = registry_lookup_ok(&reg, "external:proxy");
     let src = updatium::config::AppSource {
         allow_insecure_http: false,
         proxy: Some("http://proxy.example:8080".into()),
-        kind: SourceKind::External { id: "proxy".into(), raw: serde_json::json!({}) },
+        kind: SourceKind::External {
+            id: "proxy".into(),
+            raw: serde_json::json!({}),
+        },
     };
-    assert!(prov.check(&src, &net::build_client().unwrap()).await.unwrap().is_empty());
+    assert!(
+        prov.check(&src, &net::build_client().unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 const STUB_BAD_PROTOCOL: &str = r#"#!/usr/bin/env bash
