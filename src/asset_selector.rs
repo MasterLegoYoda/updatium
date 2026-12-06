@@ -15,9 +15,14 @@
 //! flavors (`cuda`, `avx`, `portable`, `debug`, ...) and extensions cannot
 //! drift silently.
 //!
-//! Matching is full-filename and case-insensitive. A configured
-//! `asset_regex` remains a hand-authored override with the same unique-match
-//! policy; both keys on one app is a configuration error.
+//! Matching is anchored and case-insensitive. Selectors are matched against
+//! the asset filename, its URL path, and the full URL, so link-scraped sources
+//! can pin a version directory or URL shape as well as a filename. A
+//! configured `asset_regex` remains a GitHub-only hand-authored override with
+//! the same unique-match policy; both keys on one app is a configuration
+//! error. Asset selectors are supported by `github-releases`, `html-links`,
+//! and external asset providers; tag/ref/branch channels keep their existing
+//! regex filters because their release version *is* the selected name.
 
 use crate::provider::Asset;
 use anyhow::{Context, Result, bail, ensure};
@@ -785,6 +790,15 @@ impl Selector {
         &self.raw
     }
 
+    /// Match an asset filename, URL path, or full URL. The broader labels let
+    /// link-scraped sources pin version directories while generated filename
+    /// rules continue to match ordinary GitHub assets.
+    pub fn matches_asset(&self, asset: &Asset, version: &str) -> bool {
+        self.matches(&asset.name, version)
+            || self.matches(asset.url.path(), version)
+            || self.matches(asset.url.as_str(), version)
+    }
+
     pub fn matches(&self, name: &str, version: &str) -> bool {
         let mut pos = 0;
         for part in &self.parts {
@@ -918,6 +932,66 @@ impl AssetRule {
             AssetRule::Regex { regex, .. } => regex.is_match(name),
         }
     }
+
+    /// Match an asset's filename, URL path, or full URL. `asset_regex` remains
+    /// filename-only for compatibility; selectors can target link paths.
+    pub fn matches_asset(&self, asset: &Asset, version: &str) -> bool {
+        match self {
+            AssetRule::Regex { .. } => self.matches(&asset.name, version),
+            AssetRule::Selector(selector) => selector.matches_asset(asset, version),
+        }
+    }
+}
+
+/// Compatibility policy for a source that historically accepted multiple
+/// assets without an explicit rule. Explicit rules always require uniqueness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetFallback {
+    /// `html-links` kept the lexicographically largest asset URL per version.
+    LargestUrl,
+    /// External provider plugins choose their first asset.
+    First,
+}
+
+/// Result of applying the configured rule, including all candidates for
+/// diagnostics and the legacy fallback used when no rule is configured.
+#[derive(Debug)]
+pub struct AssetSelection<'a> {
+    pub rule: Option<AssetRule>,
+    pub matching: Vec<&'a Asset>,
+    pub selected: Option<&'a Asset>,
+    pub fallback: Option<AssetFallback>,
+}
+
+/// Apply `rule` to `assets`, falling back to the source's historical choice
+/// only when no rule is configured. A rule with zero or several matches leaves
+/// `selected` empty so callers can report all candidates.
+pub fn select<'a>(
+    rule: Option<AssetRule>,
+    assets: &'a [Asset],
+    version: &str,
+    fallback: Option<AssetFallback>,
+) -> AssetSelection<'a> {
+    let matching = candidates(rule.as_ref(), assets, version);
+    let fallback = if rule.is_none() { fallback } else { None };
+    let selected = match matching.as_slice() {
+        [asset] => Some(*asset),
+        [] => None,
+        _ => match fallback {
+            Some(AssetFallback::LargestUrl) => matching
+                .iter()
+                .copied()
+                .max_by(|a, b| a.url.as_str().cmp(b.url.as_str())),
+            Some(AssetFallback::First) => matching.first().copied(),
+            None => None,
+        },
+    };
+    AssetSelection {
+        rule,
+        matching,
+        selected,
+        fallback,
+    }
 }
 
 /// All assets the rule accepts. `None` means no rule is configured.
@@ -928,7 +1002,7 @@ pub fn candidates<'a>(
 ) -> Vec<&'a Asset> {
     assets
         .iter()
-        .filter(|asset| rule.is_none_or(|rule| rule.matches(&asset.name, version)))
+        .filter(|asset| rule.is_none_or(|rule| rule.matches_asset(asset, version)))
         .collect()
 }
 
@@ -1320,6 +1394,61 @@ mod tests {
         let cuda_rule = AssetRule::selector(&cuda).unwrap();
         assert!(cuda_rule.matches("Example-1.2.4-linux-amd64-cuda.AppImage", "1.2.4"));
         assert!(!cuda_rule.matches("Example-1.2.4-linux-amd64.AppImage", "1.2.4"));
+    }
+
+    #[test]
+    fn selectors_match_filenames_url_paths_and_full_urls() {
+        let asset = Asset {
+            name: "tool.AppImage".into(),
+            url: "https://example.com/releases/1.2.3/tool.AppImage"
+                .parse()
+                .unwrap(),
+            size: None,
+            digest: None,
+        };
+        let full = Selector::parse("https://example.com/releases/{version}/tool.AppImage").unwrap();
+        assert!(full.matches_asset(&asset, "1.2.3"));
+        assert!(!full.matches_asset(&asset, "1.2.4"));
+        let path = Selector::parse("/releases/{version}/tool.AppImage").unwrap();
+        assert!(path.matches_asset(&asset, "1.2.3"));
+        let filename = Selector::parse("tool-{version}.AppImage").unwrap();
+        assert!(!filename.matches_asset(&asset, "1.2.3"));
+
+        // Hand-authored regex overrides remain filename-only.
+        let regex = AssetRule::regex("^https://").unwrap();
+        assert!(!regex.matches_asset(&asset, "1.2.3"));
+    }
+
+    #[test]
+    fn explicit_rules_ignore_legacy_fallbacks() {
+        let rule = AssetRule::selector("tool-{version}.AppImage").unwrap();
+        let unique = [
+            asset("tool-1.2.3.AppImage"),
+            asset("tool-1.2.3-arm64.AppImage"),
+        ];
+        let selection = select(
+            Some(rule.clone()),
+            &unique,
+            "1.2.3",
+            Some(AssetFallback::LargestUrl),
+        );
+        assert_eq!(selection.selected.unwrap().name, "tool-1.2.3.AppImage");
+        assert_eq!(selection.fallback, None);
+
+        let ambiguous = [
+            asset("tool-1.2.3.AppImage"),
+            Asset {
+                name: "tool-1.2.3.AppImage".into(),
+                url: "https://mirror.example.com/tool-1.2.3.AppImage"
+                    .parse()
+                    .unwrap(),
+                size: None,
+                digest: None,
+            },
+        ];
+        let selection = select(Some(rule), &ambiguous, "1.2.3", Some(AssetFallback::First));
+        assert!(selection.selected.is_none());
+        assert_eq!(selection.matching.len(), 2);
     }
 
     #[test]

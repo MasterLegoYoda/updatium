@@ -77,7 +77,6 @@ impl Provider for SourceBuild {
                     repo,
                     tag_regex: None,
                     asset_regex: None,
-                    asset_selector: None,
                     include_prereleases: true,
                     api_base: api_base.clone(),
                 };

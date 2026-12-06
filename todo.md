@@ -27,14 +27,20 @@ without silently changing platform, architecture, or build flavor.
 - [x] Add focused regression coverage across consecutive releases, architecture aliases, OS/ABI variants, uppercase extensions, version-like digits in names, missing metadata, multiple matching builds, and upstream naming changes. Verify both the onboarding preview and a subsequent update with a changed versioned filename.
 - [x] Update onboarding guidance and the product-improvement checklist only after reusable selection works end to end.
 
-Implemented through a new `asset_selector` field on `github-releases` apps. Rules
-are anchored, case-insensitive filename patterns with `{version}`,
-`{arch:CLASS}`, `{os:CLASS}`, and `{abi:CLASS}` placeholders; everything else,
-including flavors and extensions, stays literal. Onboarding classifies every
-asset, explains the suggestion, rejects contradictory/host-incompatible
-selections, and prints the generated rule before writing. Validation and the
-update engine share one selection helper and require exactly one match; no rule
-plus multiple downloadable assets is now an error instead of first-asset
+Implemented through an app-level `asset_selector`. Rules are anchored,
+case-insensitive patterns with `{version}`, `{arch:CLASS}`, `{os:CLASS}`, and
+`{abi:CLASS}` placeholders; everything else, including flavors and extensions,
+stays literal. The same rule is shared by `github-releases`, `html-links`, and
+external asset providers, and matches the asset filename, its URL path, or the
+full URL. Onboarding classifies every GitHub asset, explains the suggestion,
+rejects contradictory/host-incompatible selections, and prints the generated
+rule before writing. Validation and the update engine share one selection
+helper and require exactly one match when a rule is configured. Without a rule,
+GitHub keeps unique-match semantics, `html-links` keeps its historical
+largest-URL link, and install-capable external plugins keep first-asset
+compatibility. `html-links` now emits every matching link instead of discarding
+variants inside the provider. Tag/ref/branch/package providers reject
+`asset_selector` with a provider-specific hint and keep their regex/version
 selection. `updatium onboard <id> <repo> --replace-asset-rule` upgrades only a
 provable exact-filename pin, with an explicit confirmation and every other
 setting preserved. Recipes keep their maintained `asset_regex` filters.
@@ -293,21 +299,24 @@ including surviving subprocesses and shared external paths, are in the README.
 
 ### P1 reusable-selection verification
 
-- `cargo test --lib`: 165 passed, including selector classification, matching,
-  generation, config parse/conflict, onboarding replacement, and validation
-  preview tests.
+- `cargo test --lib` (expanded): 169 passed, including selector
+  classification, filename/path/URL matching, generation, generic-provider
+  config parse/rejection, fallback selection, onboarding replacement, and
+  validation preview tests.
 - Focused integration suites passed: `engine` (9), `completion` (6),
-  `providers` (7), `installer_plugin` (2), `external_plugin` (5),
-  `version_selection` (1), `provider_policy` (4), and the new
-  `asset_selector` suite (5), plus the unchanged cleanup, net, ownership,
-  proxy, recovery, track-only, engine-locking, source-build, docker/command,
-  probe-limit, and large-digest suites.
+  `providers` (7), `installer_plugin` (2), `external_plugin` (5), `ownership`
+  (5), `version_selection` (1), `provider_policy` (4), and the expanded
+  `asset_selector` suite (8), plus the unchanged cleanup, net, proxy, recovery,
+  track-only, engine-locking, source-build, docker/command, probe-limit, and
+  large-digest suites.
 - The `asset_selector` suite generates the rule from release 1.2.3, previews
   release 1.2.4 with a renamed and alias-spelled artifact, installs exactly
   that artifact, then updates to a further renamed release. It also proves
-  ambiguous matches and missing platform metadata stop with diagnostics, and
-  exercises `--replace-asset-rule` end to end, including refusal of a
-  hand-authored filter.
+  ambiguous matches and missing platform metadata stop with diagnostics,
+  exercises `--replace-asset-rule` end to end, and runs the same selector and
+  legacy largest-URL path through `html-links` validation and installation.
+  Config unit tests cover an external provider with a selector and rejection
+  of selectors on tag/package channels.
 - Verification used a local GitHub-like HTTP fixture with
   `allow_insecure_http`; no live GitHub API, real repository, or real
   installation was touched. The `self_update` suites and the interactive

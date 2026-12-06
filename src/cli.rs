@@ -384,6 +384,9 @@ link_regex = 'href="(?P<href>[^"]+\.AppImage)"'             # named group href r
 version_capture = '(?P<version>\d+\.\d+(\.\d+)?)'           # named group version required
 base_url = "https://example.com/"                           # resolves relative hrefs
 digest_suffix = ".sha256"                                   # optional digest sidecars
+# Optional app-level rule; chooses one of several matching links by filename,
+# URL path, or full URL. Unsure? Preview it with `updatium validate <ID>`.
+# asset_selector = "App-{version}-{os:linux}-{arch:x86_64}.AppImage"
 
 [install]
 type = "none"

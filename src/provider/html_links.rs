@@ -1,4 +1,7 @@
 //! provider = "html-links": scrape AppImage (or any file) links from a vendor page.
+//! Every matching link is returned as an asset for its captured version; the
+//! app-level `asset_selector` (or the historical largest-URL fallback) decides
+//! which one is installed.
 
 use super::{Asset, Provider, Release};
 use crate::config::{AppSource, SourceKind};
@@ -55,8 +58,10 @@ impl Provider for HtmlLinks {
         }
         let text = resp.text().await.context("reading page body")?;
 
-        // version -> lexicographically-largest asset URL
-        let mut by_version: HashMap<String, String> = HashMap::new();
+        // Keep every matching link so the app-level asset_selector can choose
+        // by filename or URL. Without a selector, the engine keeps the
+        // historical lexicographically-largest URL for compatibility.
+        let mut by_version: HashMap<String, Vec<Asset>> = HashMap::new();
         for caps in link_re.captures_iter(&text) {
             let Some(href) = caps.name("href") else {
                 continue;
@@ -72,34 +77,34 @@ impl Provider for HtmlLinks {
                 continue;
             };
             let version = vm.as_str().to_string();
-            let entry = by_version.entry(version).or_default();
-            if entry.as_str() < absolute.as_str() {
-                *entry = absolute.as_str().to_string();
+            let assets = by_version.entry(version).or_default();
+            if assets.iter().any(|asset| asset.url == absolute) {
+                continue;
             }
-        }
-
-        let mut out = Vec::new();
-        for (version, link) in by_version {
-            let asset_url = url::Url::parse(&link)?;
-            let name = asset_url
+            let name = absolute
                 .path_segments()
                 .and_then(|s| s.rev().next())
                 .unwrap_or_default()
                 .to_string();
             let digest = match &cfg.digest_suffix {
-                Some(suffix) => probe_digest(http, &asset_url, suffix).await,
+                Some(suffix) => probe_digest(http, &absolute, suffix).await,
                 None => None,
             };
+            assets.push(Asset {
+                name,
+                url: absolute,
+                size: None,
+                digest,
+            });
+        }
+
+        let mut out = Vec::new();
+        for (version, assets) in by_version {
             out.push(Release {
                 version,
                 published_at: None,
                 release_url: None,
-                assets: vec![Asset {
-                    name,
-                    url: asset_url,
-                    size: None,
-                    digest,
-                }],
+                assets,
             });
         }
         Ok(out)

@@ -9,12 +9,14 @@ use axum::{Json, Router};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+mod common;
 use updatium::asset_selector::generate_selector;
 use updatium::config::{HomePaths, load_apps};
 use updatium::engine::{Engine, UpdateOpts};
 use updatium::net;
 use updatium::onboarding_validation::validate;
 use updatium::provider::github_releases::GithubReleases;
+use updatium::provider::html_links::HtmlLinks;
 
 type ReleaseSpec = (&'static str, Vec<(&'static str, &'static [u8])>);
 
@@ -259,6 +261,104 @@ async fn missing_platform_metadata_cannot_match_a_pinned_selector() {
     assert!(failure.contains("no asset"), "{failure}");
     assert!(failure.contains("asset_selector"), "{failure}");
     assert!(!target.exists());
+}
+
+fn write_html_app(
+    home: &std::path::Path,
+    base: &str,
+    target: &std::path::Path,
+    selector: Option<&str>,
+) -> std::path::PathBuf {
+    let apps = home.join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    let selector = selector
+        .map(|selector| format!("asset_selector = \"{selector}\"\n"))
+        .unwrap_or_default();
+    let path = apps.join("site.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+id = "site"
+provider = "html-links"
+url = "{base}/site/variants/"
+link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+allow_insecure_http = true
+{selector}
+[install]
+type = "appimage"
+target = "{}"
+"#,
+            target.display()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn html_links_share_the_reusable_selector() {
+    let (base, _guard) = common::spawn().await;
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("Applications");
+    write_html_app(
+        home.path(),
+        &base,
+        &target,
+        Some("Example-{version}-{os:linux}-{arch:x86_64}.AppImage"),
+    );
+    let (paths, app) = load_app(home.path());
+    let http = net::build_client().unwrap();
+    let report = validate(&app, &paths, &HtmlLinks, &http).await.unwrap();
+    assert_eq!(report.selected_release.version, "1.2.4");
+    assert_eq!(
+        report.selected_asset.as_ref().unwrap().name,
+        "Example-1.2.4-linux-x86_64.AppImage"
+    );
+    assert_eq!(report.matching_assets.len(), 1);
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let updated = engine.update("site", &UpdateOpts::default()).await.unwrap();
+    assert!(updated.failed.is_none(), "{:?}", updated.failed);
+    assert_eq!(
+        std::fs::read(target.join("Example-1.2.4-linux-x86_64.AppImage")).unwrap(),
+        b"variant-1.2.4-x86_64"
+    );
+    assert!(!target.join("Example-1.2.4-linux-aarch64.AppImage").exists());
+}
+
+#[tokio::test]
+async fn html_links_without_a_selector_keep_the_largest_url() {
+    let (base, _guard) = common::spawn().await;
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("Applications");
+    write_html_app(home.path(), &base, &target, None);
+    let (paths, app) = load_app(home.path());
+    let http = net::build_client().unwrap();
+    let report = validate(&app, &paths, &HtmlLinks, &http).await.unwrap();
+    assert_eq!(report.selected_release.version, "1.2.4");
+    assert_eq!(
+        report.selected_asset.as_ref().unwrap().url.as_str(),
+        format!("{base}/dl/Example-1.2.4-linux-x86_64.AppImage")
+    );
+    assert_eq!(report.matching_assets.len(), 2);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("historical largest-URL")),
+        "{:?}",
+        report.warnings
+    );
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let updated = engine.update("site", &UpdateOpts::default()).await.unwrap();
+    assert!(updated.failed.is_none(), "{:?}", updated.failed);
+    assert_eq!(
+        std::fs::read(target.join("Example-1.2.4-linux-x86_64.AppImage")).unwrap(),
+        b"variant-1.2.4-x86_64"
+    );
 }
 
 async fn run_onboard(home: &std::path::Path, args: &[&str], answers: &str) -> std::process::Output {

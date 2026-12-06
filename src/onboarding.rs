@@ -205,7 +205,7 @@ pub(crate) async fn github(
             path.display()
         );
         ensure!(
-            cfg.asset_selector.is_none(),
+            existing.asset_selector.is_none(),
             "{} already uses asset_selector; nothing to replace",
             path.display()
         );
