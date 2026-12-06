@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail};
 pub struct ValidationReport {
     pub releases: Vec<Release>,
     pub selected_release: Release,
-    /// The first matching asset, as selected by the update engine.
+    /// The asset selected by the update engine, including its legacy
+    /// largest-URL/first-asset fallback when no rule is configured.
     pub selected_asset: Option<Asset>,
     /// All assets matching the configured selection on the selected release.
     pub matching_assets: Vec<Asset>,
@@ -68,43 +69,77 @@ pub async fn validate(
         .expect("nonempty releases")
         .clone();
 
-    let wants_assets = !matches!(app.install.kind, InstallType::None)
-        && matches!(
-            app.source_kind,
-            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. }
-        );
+    let wants_assets = match &app.source_kind {
+        SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => true,
+        SourceKind::External { .. } => !matches!(app.install.kind, InstallType::None),
+        _ => false,
+    };
     let mut matching_assets = Vec::new();
+    let mut selected_asset = None;
+    let mut legacy_largest_url = false;
     if wants_assets {
-        let regex = match &app.source_kind {
-            SourceKind::GithubReleases(cfg) => cfg
-                .asset_regex
-                .as_deref()
-                .map(regex::Regex::new)
-                .transpose()
-                .context("invalid asset_regex")?,
-            _ => None,
-        };
-        matching_assets.extend(
-            selected_release
-                .assets
-                .iter()
-                .filter(|asset| regex.as_ref().map_or(true, |re| re.is_match(&asset.name)))
-                .cloned(),
-        );
-        if matching_assets.is_empty() {
-            bail!(
-                "no asset of release '{}' matches the configured selection",
-                selected_release.version
-            );
+        let selection = app.select_asset(&selected_release)?;
+        matching_assets = selection
+            .matching
+            .iter()
+            .map(|asset| (*asset).clone())
+            .collect();
+        selected_asset = selection.selected.cloned();
+        legacy_largest_url = selection.fallback
+            == Some(crate::asset_selector::AssetFallback::LargestUrl)
+            && matching_assets.len() > 1;
+        if selected_asset.is_none() {
+            let names = || {
+                selected_release
+                    .assets
+                    .iter()
+                    .map(|asset| asset.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let candidates = || {
+                matching_assets
+                    .iter()
+                    .map(|asset| format!("{} ({})", asset.name, asset.url))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            match (matching_assets.len(), selection.rule) {
+                (0, Some(rule)) => bail!(
+                    "no asset of release '{}' matches {} '{}'; candidates: {}",
+                    selected_release.version,
+                    rule.kind_label(),
+                    rule.describe(),
+                    names()
+                ),
+                (0, None) => bail!(
+                    "no asset of release '{}' is available",
+                    selected_release.version
+                ),
+                (count, Some(rule)) => bail!(
+                    "release '{}' has {count} assets matching {} '{}' ({}); \
+                     make the selection unique with asset_selector or asset_regex",
+                    selected_release.version,
+                    rule.kind_label(),
+                    rule.describe(),
+                    candidates()
+                ),
+                (count, None) => bail!(
+                    "release '{}' has {count} downloadable assets and no asset_selector or \
+                     asset_regex; refusing to guess (candidates: {})",
+                    selected_release.version,
+                    candidates()
+                ),
+            }
         }
     }
-    let selected_asset = matching_assets.first().cloned();
     let mut warnings = Vec::new();
-    if matching_assets.len() > 1 {
-        warnings.push(format!(
-            "{} assets match; the first will be selected",
-            matching_assets.len()
-        ));
+    if legacy_largest_url {
+        warnings.push(
+            "no asset_selector is configured; keeping the historical largest-URL link for \
+             this release; add one to make the choice explicit"
+                .into(),
+        );
     }
     if matches!(app.install.kind, InstallType::External(_)) {
         warnings.push(

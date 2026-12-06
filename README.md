@@ -268,10 +268,44 @@ match where recognizable, and requires explicit artifact and configuration
 confirmation. The maintained `ripgrep` and `fd` recipes support Linux x86_64
 and aarch64 archives. Their filters and archive layouts are tested offline;
 upstream release changes can still require recipe maintenance. Generic GitHub
-onboarding supports AppImages and pins the exact selected filename: later
-releases with different filenames require a configuration change rather than
-silently selecting a different asset. Inspect the proposed destination before
-confirming. No artifact is downloaded or installed by onboarding.
+onboarding supports AppImages and writes a reusable `asset_selector` derived
+from the artifact you confirm, not an exact versioned filename:
+
+```toml
+asset_selector = "Example-{version}-{os:linux}-{arch:x86_64}.AppImage"
+```
+
+`{version}` matches only the selected release's version; an optional `v`
+prefix and `.`, `-`, or `_` separators are accepted. Platform placeholders
+accept documented aliases for one class (`x86_64`/`amd64`/`x64`,
+`aarch64`/`arm64`, `linux`, `gnu`/`musl`, and so on), so 32-bit builds,
+other architectures, other operating systems, and other ABIs do not match.
+Application names, build flavors (CPU/GPU, CUDA, AVX, debug/release,
+portable/installer), and the extension stay literal. The wizard explains
+the rule, refuses a contradictory or host-incompatible selection, and rejects
+one that is not a unique match. If the release version does not appear as a
+distinct filename token, it warns that the rule pins the stable name as-is and
+that a later naming change will stop selection instead of guessing. No
+artifact is downloaded or installed by onboarding.
+
+To upgrade an older exact-filename onboarding pin:
+
+```bash
+updatium onboard myapp https://github.com/owner/myapp --replace-asset-rule
+```
+
+This uses the same preview and explicit confirmation, changes only the
+selection key in the existing app file, and refuses general hand-authored
+`asset_regex` filters. The file is rewritten in its current format, so comments
+and key order may change; all other settings are preserved.
+
+Asset selection is shared by onboarding validation and updates. A configured
+`asset_selector` must match exactly one asset; zero or several matches report
+every candidate instead of guessing. The same app-level rule can be
+hand-authored for `html-links` and external asset providers; see
+[Asset selection](#asset-selection). `asset_regex` remains a GitHub-only
+hand-authored override and cannot be combined with a selector. Inspect the
+proposed destination before confirming.
 
 To adopt an installation, enter an executable path when prompted. The wizard runs
 it with `--version` and shows the first nonempty output line for confirmation;
@@ -297,7 +331,8 @@ id = "freecad"
 provider = "github-releases"
 repo = "FreeCAD/FreeCAD"
 tag_regex = '^v?\d'
-asset_regex = '\.AppImage$'
+# `updatium onboard` generates the real rule after you confirm an artifact.
+asset_selector = "FreeCAD-{version}-{os:linux}-{arch:x86_64}.AppImage"
 
 [install]
 type = "appimage"
@@ -604,18 +639,65 @@ the package owns its files and desktop entry, so `[install.desktop]`,
 tracked under Updatium's install tree; configure `installed_version_cmd` (for
 example `["dpkg-query", "-W", "-f=${Version}", "<package>"]`) to observe it.
 
+### Asset selection
+
+`asset_selector` is an app-level key, not a provider field. It applies to any
+provider that exposes downloadable assets: `github-releases`, `html-links`, and
+external providers. Channels that select a tag, ref, branch, or package
+(`source-build`, `docker-registry`, `flatpak`, `apt`, `command`) do not use it;
+keep `ref_regex`, `tag_regex`, `branch_regex`, or the package manager's version
+selection for those.
+
+A selector is anchored and case-insensitive. It is matched against the asset
+filename, its URL path, and the full URL. This lets a scraped page pin a
+version directory even when the filename never changes:
+
+```toml
+provider = "html-links"
+url = "https://example.com/downloads/"
+link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+asset_selector = "/downloads/{version}/Example.AppImage"
+```
+
+`{version}` matches the selected release's version (optional `v` prefix;
+`.`, `-`, and `_` separators are interchangeable). `{arch:CLASS}`,
+`{os:CLASS}`, and `{abi:CLASS}` accept only aliases of the named class, so
+Linux/Windows/macOS, x86_64/aarch64/32-bit variants, and GNU/musl cannot
+silently cross over. Everything else is literal, including application names,
+flavors such as CUDA/AVX/portable/debug, and extensions. Escape literal `{` or
+`}` by doubling it.
+
+A configured rule requires exactly one matching asset. With no rule,
+`github-releases` requires the release to expose exactly one asset;
+`html-links` keeps its historical lexicographically-largest URL per version;
+install-capable external providers keep their plugin's first-asset contract.
+Those fallbacks exist for compatibility, not as a recommendation: add a
+selector when a release carries several variants. `asset_regex` is a
+GitHub-only, filename-only override and cannot be combined with
+`asset_selector`.
+
+Run `updatium validate <id>` after editing a selector to preview the chosen
+release, asset, and destination without installing.
+
 ### Provider fields
 
 **`github-releases`** — `repo` (owner/name, required), `tag_regex`,
 `asset_regex`, `include_prereleases` (default false), `api_base`
-(default `https://api.github.com`; override for GHES/tests). `tag_regex` matches
-the tag, not the display name. Drafts always skipped. Digests come from the asset `digest` field or a sibling
+(default `https://api.github.com`; override for GHES/tests). `tag_regex`
+matches the tag, not the display name. Drafts always skipped. Asset selection
+uses the app-level `asset_selector` (recommended) or GitHub's `asset_regex`;
+they cannot be combined. A GitHub release with neither key must expose exactly
+one asset.
+Digests come from the asset `digest` field or a sibling
 `<asset>.sha256` / `SHA256SUMS` asset.
 
 **`html-links`** — `url`, `link_regex` (named group `href`),
 `version_capture` (named group `version`), optional `base_url`,
-`digest_suffix`. Deduplicates by version keeping the lexicographically-largest
-asset. A missing sidecar is “no digest”, never an error.
+`digest_suffix`. Every matching link becomes an asset for its captured version.
+The app-level `asset_selector` chooses one; without it, the historical
+lexicographically-largest URL per version is used. A missing sidecar is “no
+digest”, never an error.
 
 **`command`** — `check_cmd` (argv; newline-separated versions on stdout),
 optional `apply_cmd` (`{version}` substituted; omit = track-only).
@@ -901,7 +983,10 @@ See `examples/provider-example.sh` for a working bash+python implementation.
 
 External-provider apps are no longer limited to tracking: with an `[install]`
 section they flow through the same download → digest-verify → install pipeline
-as builtin providers.
+as builtin providers. An app-level `asset_selector` is applied to the returned
+assets; without one, the first asset is used for backward compatibility. The
+selector is consumed by the engine and is not forwarded in the plugin's
+remaining config.
 
 ## Installer plugins
 

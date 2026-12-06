@@ -44,7 +44,7 @@ async fn previews_latest_matching_asset_and_probe_without_installing() {
     let temp = tempfile::tempdir().unwrap();
     let home = HomePaths::resolve(Some(temp.path())).unwrap();
     let app = app(
-        "asset_regex = 'linux'\ninstalled_version_cmd = ['sh', '-c', 'printf \"\\n1.0.0\\n\"']\n[install]\ntype = 'appimage'\n",
+        "asset_regex = 'linux-a$'\ninstalled_version_cmd = ['sh', '-c', 'printf \"\\n1.0.0\\n\"']\n[install]\ntype = 'appimage'\n",
     );
     let provider = TestProvider(vec![
         release("1.0.0", &["old-linux"]),
@@ -55,11 +55,68 @@ async fn previews_latest_matching_asset_and_probe_without_installing() {
         .unwrap();
     assert_eq!(report.selected_release.version, "2.0.0");
     assert_eq!(report.selected_asset.unwrap().name, "linux-a");
-    assert_eq!(report.matching_assets.len(), 2);
+    assert_eq!(report.matching_assets.len(), 1);
     assert_eq!(report.installed_version.as_deref(), Some("1.0.0"));
     assert_eq!(report.destination, Some(home.default_appimage_target()));
-    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings.is_empty());
     assert!(!home.state_dir.exists());
+}
+
+#[tokio::test]
+async fn selector_preview_survives_a_new_release_and_rejects_variants() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = HomePaths::resolve(Some(temp.path())).unwrap();
+    let app = app(
+        "asset_selector = 'Example-{version}-{os:linux}-{arch:x86_64}.AppImage'\n[install]\ntype = 'appimage'\n",
+    );
+    let provider = TestProvider(vec![
+        release(
+            "1.2.3",
+            &[
+                "Example-1.2.3-linux-x86_64.AppImage",
+                "Example-1.2.3-linux-aarch64.AppImage",
+                "Example-1.2.3-windows-x86_64.exe",
+            ],
+        ),
+        release(
+            "1.2.4",
+            &[
+                "Example-1.2.4-linux-amd64.AppImage",
+                "Example-1.2.4-linux-aarch64.AppImage",
+                "Example-1.2.4-linux-amd64.AppImage.sha256",
+            ],
+        ),
+    ]);
+    let report = validate(&app, &home, &provider, &reqwest::Client::new())
+        .await
+        .unwrap();
+    assert_eq!(report.selected_release.version, "1.2.4");
+    assert_eq!(
+        report.selected_asset.unwrap().name,
+        "Example-1.2.4-linux-amd64.AppImage"
+    );
+    assert_eq!(report.matching_assets.len(), 1);
+}
+
+#[tokio::test]
+async fn rejects_ambiguous_asset_matches_instead_of_selecting_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = HomePaths::resolve(Some(temp.path())).unwrap();
+    let app = app("asset_regex = 'linux'\n[install]\ntype = 'appimage'\n");
+    let err = validate(
+        &app,
+        &home,
+        &TestProvider(vec![release("2.0.0", &["linux-a", "linux-b"])]),
+        &reqwest::Client::new(),
+    )
+    .await
+    .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(message.contains("make the selection unique"), "{message}");
+    assert!(
+        message.contains("linux-a") && message.contains("linux-b"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

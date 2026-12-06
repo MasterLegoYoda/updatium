@@ -9,6 +9,7 @@
 //!                                                  inline digests + a SHA256SUMS asset)
 //!   GET /dl/<file>                                 arbitrary known bytes (+ .sha256 sidecars)
 //!   GET /site/                                     HTML page with three AppImage hrefs
+//!   GET /site/variants/                            two architectures for two versions
 //!   GET /site/files/<file>                         site-relative downloads + sidecars
 //!   GET /v2/auth                                   docker token endpoint
 //!   GET /v2/{*repo}/tags/list                      docker tag list
@@ -30,6 +31,10 @@ const APP_200: &[u8] = b"fixture-appimage-bytes-2.0.0-prerelease";
 const APP_180: &[u8] = b"fixture-appimage-bytes-1.8.0";
 const FOO_12: &[u8] = b"foo-site-download-2024.06.12";
 const FOO_11: &[u8] = b"foo-site-download-2024.06.11";
+const VARIANT_123_X64: &[u8] = b"variant-1.2.3-x86_64";
+const VARIANT_123_ARM: &[u8] = b"variant-1.2.3-aarch64";
+const VARIANT_124_X64: &[u8] = b"variant-1.2.4-x86_64";
+const VARIANT_124_ARM: &[u8] = b"variant-1.2.4-aarch64";
 
 fn sha(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -162,6 +167,10 @@ async fn dl(Path(name): Path<String>) -> Response {
         "app-2.0.0-x86_64.AppImage" => APP_200.to_vec(),
         "app-1.8.0-x86_64.AppImage" => APP_180.to_vec(),
         "Foo-2024.06.11-x86_64.AppImage" => FOO_11.to_vec(),
+        "Example-1.2.3-linux-x86_64.AppImage" => VARIANT_123_X64.to_vec(),
+        "Example-1.2.3-linux-aarch64.AppImage" => VARIANT_123_ARM.to_vec(),
+        "Example-1.2.4-linux-x86_64.AppImage" => VARIANT_124_X64.to_vec(),
+        "Example-1.2.4-linux-aarch64.AppImage" => VARIANT_124_ARM.to_vec(),
         "SHA256SUMS" => f.sums.into_bytes(),
         "Foo-2024.06.11-x86_64.AppImage.sha256" => f.foo11_sidecar.into_bytes(),
         _ => return (StatusCode::NOT_FOUND, format!("no fixture file {name:?}")).into_response(),
@@ -216,6 +225,19 @@ async fn site() -> Response {
 <a href="Foo-2024.06.02-x86_64.AppImage">Foo ancient</a>
 <a href="files/Foo-2025.99.99-poisoned-x86_64.AppImage">Foo future (bad checksum)</a>
 <a href="docs/readme.md">not an appimage</a>
+</body></html>
+"##;
+    ([(axum::http::header::CONTENT_TYPE, "text/html")], html).into_response()
+}
+
+async fn site_variants() -> Response {
+    // Two architectures per version. The aarch64 link is listed first so a
+    // largest-URL fallback is distinguishable from first-match behavior.
+    let html = r##"<html><body>
+<a href="/dl/Example-1.2.3-linux-aarch64.AppImage">old arm</a>
+<a href="/dl/Example-1.2.3-linux-x86_64.AppImage">old x64</a>
+<a href="/dl/Example-1.2.4-linux-aarch64.AppImage">new arm</a>
+<a href="/dl/Example-1.2.4-linux-x86_64.AppImage">new x64</a>
 </body></html>
 "##;
     ([(axum::http::header::CONTENT_TYPE, "text/html")], html).into_response()
@@ -357,6 +379,7 @@ async fn main() {
         .route("/dl/{*name}", get(dl))
         .route("/slow/{bytes}", get(slow))
         .route("/site/", get(site))
+        .route("/site/variants/", get(site_variants))
         .route("/site/files/{*name}", get(site_files))
         .route("/v2/auth", get(v2_auth))
         .route("/v2/{*rest}", get(v2_catchall));

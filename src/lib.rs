@@ -1,6 +1,7 @@
 //! Updatium library: providers, engine, installers, storage.
 //! The `updatium` binary is a thin dispatcher over this library.
 
+pub mod asset_selector;
 pub mod build_info;
 pub mod cleanup;
 pub mod cli;

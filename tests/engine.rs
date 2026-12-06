@@ -277,6 +277,7 @@ provider = "github-releases"
 allow_insecure_http = true
 repo = "demo/app"
 api_base = "{base}/gh"
+asset_regex = '\.AppImage$'
 installed_version_cmd = ["sh", "-c", "echo 2.0.0"]
 
 [install]

@@ -628,6 +628,8 @@ pub struct GithubReleasesCfg {
     pub repo: String, // owner/name
     #[serde(default)]
     pub tag_regex: Option<String>,
+    /// GitHub-only, filename-only hand-authored filter. Cannot be combined
+    /// with the app-level `asset_selector`.
     #[serde(default)]
     pub asset_regex: Option<String>,
     #[serde(default)]
@@ -837,6 +839,10 @@ pub struct AppFile {
     pub policy: UpdatePolicy,
     pub allow_insecure_http: bool,
     pub proxy: Option<String>,
+    /// Reusable, anchored asset rule. Applies to providers that expose
+    /// downloadable assets: GitHub releases, scraped HTML links, and external
+    /// asset providers. Mutually exclusive with GitHub's `asset_regex`.
+    pub asset_selector: Option<String>,
     /// Optional authoritative version probe, consulted even after an update.
     /// A failed or empty probe means the installed version is unknown.
     pub installed_version_cmd: Option<Vec<String>>,
@@ -854,6 +860,48 @@ impl AppFile {
             proxy: self.proxy.clone(),
             kind: self.source_kind.clone(),
         }
+    }
+
+    /// The configured artifact selection rule, if any. Any asset-emitting
+    /// source may use the app-level `asset_selector`; GitHub additionally
+    /// supports a hand-authored `asset_regex`.
+    pub fn asset_rule(&self) -> Result<Option<crate::asset_selector::AssetRule>> {
+        if let Some(selector) = &self.asset_selector {
+            return Ok(Some(crate::asset_selector::AssetRule::selector(selector)?));
+        }
+        if let SourceKind::GithubReleases(cfg) = &self.source_kind {
+            if let Some(regex) = &cfg.asset_regex {
+                return Ok(Some(crate::asset_selector::AssetRule::regex(regex)?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Select the asset for `release` with the same policy used by onboarding
+    /// validation and updates. Linked HTML pages keep their historical
+    /// largest-URL choice when no rule is configured; external plugins keep
+    /// their first-asset contract. A configured rule always requires one
+    /// unique match.
+    pub fn select_asset<'a>(
+        &self,
+        release: &'a crate::provider::Release,
+    ) -> Result<crate::asset_selector::AssetSelection<'a>> {
+        let rule = self.asset_rule()?;
+        let fallback = if rule.is_none() {
+            match &self.source_kind {
+                SourceKind::HtmlLinks(_) => Some(crate::asset_selector::AssetFallback::LargestUrl),
+                SourceKind::External { .. } => Some(crate::asset_selector::AssetFallback::First),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(crate::asset_selector::select(
+            rule,
+            &release.assets,
+            &release.version,
+            fallback,
+        ))
     }
 
     /// Two-pass parse of one app definition file. The format is inferred from
@@ -892,6 +940,7 @@ impl AppFile {
         let allow_insecure_http =
             opt_field::<bool>(&mut table, "allow_insecure_http", path_for_errors)?.unwrap_or(false);
         let proxy = opt_field::<String>(&mut table, "proxy", path_for_errors)?;
+        let asset_selector = opt_field::<String>(&mut table, "asset_selector", path_for_errors)?;
         let installed_version_cmd =
             opt_field::<Vec<String>>(&mut table, "installed_version_cmd", path_for_errors)?;
         let post_install_check_cmd =
@@ -951,6 +1000,38 @@ impl AppFile {
             }
         };
 
+        if let Some(selector) = &asset_selector {
+            crate::asset_selector::Selector::parse(selector)
+                .map_err(|e| anyhow::anyhow!("{path_for_errors}: invalid asset_selector: {e:#}"))?;
+            if !matches!(
+                source_kind,
+                SourceKind::GithubReleases(_)
+                    | SourceKind::HtmlLinks(_)
+                    | SourceKind::External { .. }
+            ) {
+                let hint = match provider.as_str() {
+                    "docker-registry" => "; use tag_regex to filter version tags",
+                    "source-build" => "; use ref_regex to filter Git tags",
+                    "flatpak" => "; use branch_regex or version_field to choose a ref",
+                    _ => "",
+                };
+                bail!(
+                    "{path_for_errors}: asset_selector applies only to providers with \
+                     downloadable assets (github-releases, html-links, external:<name>); \
+                     provider '{provider}' selects version names, not assets{hint}"
+                );
+            }
+        }
+        if let SourceKind::GithubReleases(cfg) = &source_kind {
+            if asset_selector.is_some() && cfg.asset_regex.is_some() {
+                bail!(
+                    "{path_for_errors}: asset_regex and asset_selector cannot both be set; \
+                     remove asset_regex to use the reusable selector, or remove asset_selector \
+                     to keep the hand-authored filter"
+                );
+            }
+        }
+
         Ok(AppFile {
             id,
             provider,
@@ -959,6 +1040,7 @@ impl AppFile {
             policy,
             allow_insecure_http,
             proxy,
+            asset_selector,
             installed_version_cmd,
             post_install_check_cmd,
             install,
@@ -1061,6 +1143,195 @@ mod tests {
         }
         assert_eq!(app.install.kind, InstallType::Appimage);
         assert_eq!(app.install.desktop.as_ref().unwrap().name, "FreeCAD");
+    }
+
+    #[test]
+    fn github_asset_selector_parses_and_conflicts_with_regex() {
+        let selector = r#"
+            id = "demo"
+            provider = "github-releases"
+            repo = "demo/app"
+            asset_selector = 'Example-{version}-{os:linux}-{arch:x86_64}.AppImage'
+
+            [install]
+            type = "appimage"
+        "#;
+        let app = AppFile::parse(selector, "apps.d/demo.toml").unwrap();
+        let rule = app.asset_rule().unwrap().unwrap();
+        assert_eq!(rule.kind_label(), "asset_selector");
+        assert!(rule.matches("Example-1.2.4-linux-amd64.AppImage", "1.2.4"));
+        assert!(!rule.matches("Example-1.2.4-linux-aarch64.AppImage", "1.2.4"));
+
+        let both = r#"
+            id = "demo"
+            provider = "github-releases"
+            repo = "demo/app"
+            asset_regex = 'x'
+            asset_selector = 'x-{version}.AppImage'
+
+            [install]
+            type = "appimage"
+        "#;
+        let err = AppFile::parse(both, "apps.d/demo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot both be set"), "{err}");
+
+        let bad = selector.replace("{arch:x86_64}", "{arch:sparc}");
+        let err = AppFile::parse(&bad, "apps.d/demo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid asset_selector") && err.contains("sparc"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn asset_selector_supports_asset_providers_and_rejects_version_channels() {
+        let html = r#"
+            id = "site"
+            provider = "html-links"
+            url = "https://example.com/downloads/"
+            link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+            version_capture = '(?P<version>\d+\.\d+\.\d+)'
+            asset_selector = "Example-{version}-{os:linux}-{arch:x86_64}.AppImage"
+
+            [install]
+            type = "appimage"
+        "#;
+        let app = AppFile::parse(html, "apps.d/site.toml").unwrap();
+        assert_eq!(
+            app.asset_rule().unwrap().unwrap().kind_label(),
+            "asset_selector"
+        );
+        assert!(matches!(app.source_kind, SourceKind::HtmlLinks(_)));
+
+        let external = r#"
+            id = "plug"
+            provider = "external:stub"
+            asset_selector = "tool-{version}.AppImage"
+
+            [install]
+            type = "appimage"
+        "#;
+        assert!(AppFile::parse(external, "apps.d/plug.toml").is_ok());
+
+        let cases = [
+            (
+                "docker-registry",
+                "image = 'owner/app'\npull_cmd = ['docker']\n",
+            ),
+            (
+                "source-build",
+                "repo_url = 'https://example.com/repo.git'\nref_regex = '^refs/tags/'\n[build]\nsteps = []\ntracked_files = []\nartifacts = []\n",
+            ),
+            (
+                "flatpak",
+                "app_id = 'org.example.App'\nremote = 'flathub'\n",
+            ),
+            ("command", "check_cmd = ['true']\n"),
+            ("apt", "package = 'htop'\n"),
+        ];
+        for (provider, fields) in cases {
+            let text = format!(
+                "id = 'x'\nprovider = '{provider}'\n\
+                 asset_selector = 'tool-{{version}}'\n{fields}"
+            );
+            let err = AppFile::parse(&text, "apps.d/x.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("asset_selector applies only") && err.contains(provider),
+                "{provider}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_keeps_legacy_fallbacks_only_without_a_rule() {
+        let release = crate::provider::Release {
+            version: "1.2.3".into(),
+            published_at: None,
+            release_url: None,
+            assets: ["a", "z"]
+                .iter()
+                .map(|name| crate::provider::Asset {
+                    name: format!("tool-{name}.AppImage"),
+                    url: url::Url::parse(&format!("https://example.com/{name}/tool.AppImage"))
+                        .unwrap(),
+                    size: None,
+                    digest: None,
+                })
+                .collect(),
+        };
+
+        let html = AppFile::parse(
+            "id = 'site'\nprovider = 'html-links'\nurl = 'https://example.com/'\n\
+             link_regex = 'href=\"(?P<href>[^\"]+\\.AppImage)\"'\n\
+             version_capture = '(?P<version>\\d+\\.\\d+\\.\\d+)'\n\
+             [install]\ntype = 'appimage'\n",
+            "apps.d/site.toml",
+        )
+        .unwrap();
+        let selection = html.select_asset(&release).unwrap();
+        assert_eq!(selection.matching.len(), 2);
+        assert_eq!(
+            selection.fallback,
+            Some(crate::asset_selector::AssetFallback::LargestUrl)
+        );
+        assert_eq!(
+            selection.selected.unwrap().url.as_str(),
+            "https://example.com/z/tool.AppImage"
+        );
+
+        let github = AppFile::parse(
+            "id = 'gh'\nprovider = 'github-releases'\nrepo = 'o/r'\n[install]\ntype = 'appimage'\n",
+            "apps.d/gh.toml",
+        )
+        .unwrap();
+        let selection = github.select_asset(&release).unwrap();
+        assert_eq!(selection.matching.len(), 2);
+        assert!(selection.selected.is_none());
+        assert_eq!(selection.fallback, None);
+
+        let external = AppFile::parse(
+            "id = 'plug'\nprovider = 'external:stub'\n[install]\ntype = 'appimage'\n",
+            "apps.d/plug.toml",
+        )
+        .unwrap();
+        let selection = external.select_asset(&release).unwrap();
+        assert_eq!(selection.selected.unwrap().name, "tool-a.AppImage");
+
+        let external_rule = AppFile::parse(
+            "id = 'plug'\nprovider = 'external:stub'\n\
+             asset_selector = 'tool-{version}-{arch:x86_64}.AppImage'\n\
+             [install]\ntype = 'appimage'\n",
+            "apps.d/plug.toml",
+        )
+        .unwrap();
+        let variants = crate::provider::Release {
+            version: "1.2.3".into(),
+            published_at: None,
+            release_url: None,
+            assets: ["x86_64", "aarch64"]
+                .iter()
+                .map(|arch| crate::provider::Asset {
+                    name: format!("tool-1.2.3-{arch}.AppImage"),
+                    url: url::Url::parse(&format!("https://example.com/{arch}/tool.AppImage"))
+                        .unwrap(),
+                    size: None,
+                    digest: None,
+                })
+                .collect(),
+        };
+        let selection = external_rule.select_asset(&variants).unwrap();
+        assert_eq!(selection.matching.len(), 1);
+        assert_eq!(
+            selection.selected.unwrap().name,
+            "tool-1.2.3-x86_64.AppImage"
+        );
+        assert_eq!(selection.fallback, None);
     }
 
     #[test]
