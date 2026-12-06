@@ -10,22 +10,34 @@ reopening of those fixes.
 
 ### P1 — Intelligent, reusable artifact filename handling
 
-Generic GitHub onboarding currently pins the selected AppImage's exact filename.
-Versioned filenames therefore require manual edits on later releases. Replace
-that limitation with an explainable selection rule that survives version changes
+Generic GitHub onboarding previously pinned the selected AppImage's exact
+filename. Versioned filenames therefore required manual edits on later releases.
+It now derives an explainable selection rule that survives version changes
 without silently changing platform, architecture, or build flavor.
 
-- [ ] Recognize common CPU architecture aliases using token-aware matching, including `x86_64`/`amd64`/`x64` and `aarch64`/`arm64`; distinguish 32-bit x86 and ARM variants rather than conflating them with 64-bit builds.
-- [ ] Recognize OS/platform markers such as Linux, Windows, and macOS/Darwin, including target triples; distinguish relevant ABI/runtime variants such as GNU versus musl instead of treating every matching CPU as compatible.
-- [ ] Separate release-version tokens from stable application, platform, architecture, extension, and build-flavor components. Support optional `v` prefixes, separators, and date/build-style versions without wildcarding unrelated digits in application names or platform identifiers.
-- [ ] Generate a reusable artifact selector from the confirmed asset and release metadata rather than an exact versioned filename. Preserve explicit user/recipe overrides and show the resulting rule before saving it.
-- [ ] Preserve meaningful variants such as CPU/GPU, CUDA, AVX, debug/release, and portable/installer packages. Ask for a choice when those variants cannot be inferred safely; never silently switch variants across releases.
-- [ ] Exclude checksum/signature sidecars, source archives, debug symbols, and unsupported installer formats from automatic executable suggestions; keep actual archive/install-shape support explicit.
-- [ ] Treat absent or contradictory platform information as uncertainty. Explain suggestions and reject incompatible or ambiguous selections instead of choosing the first asset or broadening the rule until something matches.
-- [ ] Use the same selection semantics during onboarding, validation, checking, and updating so a confirmed preview agrees with the artifact actually installed. Continue supporting maintained recipe filters.
-- [ ] Provide a reviewed way to replace existing exact-filename onboarding rules; do not silently rewrite hand-authored filters.
-- [ ] Add focused regression coverage across consecutive releases, architecture aliases, OS/ABI variants, uppercase extensions, version-like digits in names, missing metadata, multiple matching builds, and upstream naming changes. Verify both the onboarding preview and a subsequent update with a changed versioned filename.
-- [ ] Update onboarding guidance and the product-improvement checklist only after reusable selection works end to end.
+- [x] Recognize common CPU architecture aliases using token-aware matching, including `x86_64`/`amd64`/`x64` and `aarch64`/`arm64`; distinguish 32-bit x86 and ARM variants rather than conflating them with 64-bit builds.
+- [x] Recognize OS/platform markers such as Linux, Windows, and macOS/Darwin, including target triples; distinguish relevant ABI/runtime variants such as GNU versus musl instead of treating every matching CPU as compatible.
+- [x] Separate release-version tokens from stable application, platform, architecture, extension, and build-flavor components. Support optional `v` prefixes, separators, and date/build-style versions without wildcarding unrelated digits in application names or platform identifiers.
+- [x] Generate a reusable artifact selector from the confirmed asset and release metadata rather than an exact versioned filename. Preserve explicit user/recipe overrides and show the resulting rule before saving it.
+- [x] Preserve meaningful variants such as CPU/GPU, CUDA, AVX, debug/release, and portable/installer packages. Ask for a choice when those variants cannot be inferred safely; never silently switch variants across releases.
+- [x] Exclude checksum/signature sidecars, source archives, debug symbols, and unsupported installer formats from automatic executable suggestions; keep actual archive/install-shape support explicit.
+- [x] Treat absent or contradictory platform information as uncertainty. Explain suggestions and reject incompatible or ambiguous selections instead of choosing the first asset or broadening the rule until something matches.
+- [x] Use the same selection semantics during onboarding, validation, checking, and updating so a confirmed preview agrees with the artifact actually installed. Continue supporting maintained recipe filters.
+- [x] Provide a reviewed way to replace existing exact-filename onboarding rules; do not silently rewrite hand-authored filters.
+- [x] Add focused regression coverage across consecutive releases, architecture aliases, OS/ABI variants, uppercase extensions, version-like digits in names, missing metadata, multiple matching builds, and upstream naming changes. Verify both the onboarding preview and a subsequent update with a changed versioned filename.
+- [x] Update onboarding guidance and the product-improvement checklist only after reusable selection works end to end.
+
+Implemented through a new `asset_selector` field on `github-releases` apps. Rules
+are anchored, case-insensitive filename patterns with `{version}`,
+`{arch:CLASS}`, `{os:CLASS}`, and `{abi:CLASS}` placeholders; everything else,
+including flavors and extensions, stays literal. Onboarding classifies every
+asset, explains the suggestion, rejects contradictory/host-incompatible
+selections, and prints the generated rule before writing. Validation and the
+update engine share one selection helper and require exactly one match; no rule
+plus multiple downloadable assets is now an error instead of first-asset
+selection. `updatium onboard <id> <repo> --replace-asset-rule` upgrades only a
+provable exact-filename pin, with an explicit confirmation and every other
+setting preserved. Recipes keep their maintained `asset_regex` filters.
 
 **Acceptance example:** after confirming `Example-1.2.3-linux-x86_64.AppImage`,
 the next release's `Example-1.2.4-linux-x86_64.AppImage` is selected without
@@ -278,6 +290,28 @@ including surviving subprocesses and shared external paths, are in the README.
 - All 40 focused tests passed: 8 engine integration tests, 7 version tests, 16 installer tests, and 9 integration tests across `track_only`, `version_selection`, `completion`, `engine_locking`, and `large_digest`.
 - The exercised regressions include process interruption, failed state commits, concurrent operations, integration failures, and digest rejection.
 - No real software was updated. No full test suite, power-loss simulation, or security audit was performed. Interactive TUI behavior was not re-exercised during this reassessment.
+
+### P1 reusable-selection verification
+
+- `cargo test --lib`: 165 passed, including selector classification, matching,
+  generation, config parse/conflict, onboarding replacement, and validation
+  preview tests.
+- Focused integration suites passed: `engine` (9), `completion` (6),
+  `providers` (7), `installer_plugin` (2), `external_plugin` (5),
+  `version_selection` (1), `provider_policy` (4), and the new
+  `asset_selector` suite (5), plus the unchanged cleanup, net, ownership,
+  proxy, recovery, track-only, engine-locking, source-build, docker/command,
+  probe-limit, and large-digest suites.
+- The `asset_selector` suite generates the rule from release 1.2.3, previews
+  release 1.2.4 with a renamed and alias-spelled artifact, installs exactly
+  that artifact, then updates to a further renamed release. It also proves
+  ambiguous matches and missing platform metadata stop with diagnostics, and
+  exercises `--replace-asset-rule` end to end, including refusal of a
+  hand-authored filter.
+- Verification used a local GitHub-like HTTP fixture with
+  `allow_insecure_http`; no live GitHub API, real repository, or real
+  installation was touched. The `self_update` suites and the interactive
+  menu were not re-run in this pass.
 
 ### Earlier implementation verification
 

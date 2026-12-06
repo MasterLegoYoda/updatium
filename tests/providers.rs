@@ -27,6 +27,7 @@ fn gh_cfg(base: &str, include_prereleases: bool) -> GithubReleasesCfg {
         repo: "demo/app".into(),
         tag_regex: None,
         asset_regex: Some(r"\.AppImage$".into()),
+        asset_selector: None,
         include_prereleases,
         api_base: format!("{base}/gh"),
     }

@@ -76,6 +76,9 @@ pub enum Cmd {
         id: String,
         /// HTTPS GitHub repository URL, or recipe:ripgrep / recipe:fd
         repository: String,
+        /// Replace an existing exact-filename onboarding pin with a reusable selector
+        #[arg(long)]
+        replace_asset_rule: bool,
     },
     /// Validate a trusted app configuration without installing it
     Validate {
@@ -358,7 +361,10 @@ id = "<ID>"
 provider = "github-releases"
 repo = "owner/name"              # required: owner/name
 tag_regex = '^v?\d'              # optional filter on tag/release name
-asset_regex = '\.AppImage$'      # optional filter on assets
+# Selection must match exactly one asset. Prefer `updatium onboard` to generate
+# a reusable rule; the name below is illustrative.
+asset_selector = "App-{version}-{os:linux}-{arch:x86_64}.AppImage"
+# asset_regex = '^App-.*-x86_64\.AppImage$'  # alternative hand-authored filter
 include_prereleases = false
 
 [install]
@@ -879,11 +885,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             cmd_add(cli, id, provider, *edit, *format)?;
             Ok(0)
         }
-        Cmd::Onboard { id, repository } => {
+        Cmd::Onboard {
+            id,
+            repository,
+            replace_asset_rule,
+        } => {
             tokio::runtime::Runtime::new()?.block_on(crate::onboarding::github(
                 cli.home.as_deref(),
                 id,
                 repository,
+                *replace_asset_rule,
             ))?;
             Ok(0)
         }

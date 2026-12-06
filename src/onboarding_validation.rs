@@ -68,44 +68,64 @@ pub async fn validate(
         .expect("nonempty releases")
         .clone();
 
-    let wants_assets = !matches!(app.install.kind, InstallType::None)
-        && matches!(
-            app.source_kind,
-            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. }
-        );
+    let wants_assets = match &app.source_kind {
+        SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => true,
+        SourceKind::External { .. } => !matches!(app.install.kind, InstallType::None),
+        _ => false,
+    };
     let mut matching_assets = Vec::new();
     if wants_assets {
-        let regex = match &app.source_kind {
-            SourceKind::GithubReleases(cfg) => cfg
-                .asset_regex
-                .as_deref()
-                .map(regex::Regex::new)
-                .transpose()
-                .context("invalid asset_regex")?,
-            _ => None,
-        };
-        matching_assets.extend(
+        let rule = app.asset_rule()?;
+        matching_assets = crate::asset_selector::candidates(
+            rule.as_ref(),
+            &selected_release.assets,
+            &selected_release.version,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let names = || {
             selected_release
                 .assets
                 .iter()
-                .filter(|asset| regex.as_ref().map_or(true, |re| re.is_match(&asset.name)))
-                .cloned(),
-        );
+                .map(|asset| asset.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         if matching_assets.is_empty() {
+            match rule {
+                Some(rule) => bail!(
+                    "no asset of release '{}' matches {} '{}'; candidates: {}",
+                    selected_release.version,
+                    rule.kind_label(),
+                    rule.describe(),
+                    names()
+                ),
+                None => bail!(
+                    "no asset of release '{}' is available",
+                    selected_release.version
+                ),
+            }
+        }
+        // External providers define their own first-asset contract; every
+        // configurable provider must be unambiguous so the preview and the
+        // artifact actually installed cannot disagree.
+        if matching_assets.len() > 1 && !matches!(app.source_kind, SourceKind::External { .. }) {
             bail!(
-                "no asset of release '{}' matches the configured selection",
-                selected_release.version
+                "release '{}' has {} assets matching the configured selection ({}); \
+                 make the selection unique with asset_selector or asset_regex",
+                selected_release.version,
+                matching_assets.len(),
+                matching_assets
+                    .iter()
+                    .map(|asset| asset.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
     }
     let selected_asset = matching_assets.first().cloned();
     let mut warnings = Vec::new();
-    if matching_assets.len() > 1 {
-        warnings.push(format!(
-            "{} assets match; the first will be selected",
-            matching_assets.len()
-        ));
-    }
     if matches!(app.install.kind, InstallType::External(_)) {
         warnings.push(
             "external installer destination and behavior cannot be validated without running it"

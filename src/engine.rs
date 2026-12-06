@@ -947,42 +947,69 @@ impl Engine {
     }
 
     /// The primary downloadable asset of the target release, when the app type
-    /// carries assets. Errors when assets exist but none match `asset_regex`.
+    /// carries assets. Selection uses the same rule and unique-match policy as
+    /// onboarding validation. Errors when assets exist but none, or more than
+    /// one, match the configured rule.
     fn primary_asset(&self, app: &AppFile, target: &Release) -> Result<Option<provider::Asset>> {
-        let wants_assets = matches!(
-            app.source_kind,
-            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) | SourceKind::External { .. }
-        );
+        // GitHub and HTML releases always flow through download/verify; an
+        // external provider with no installer is track-only and needs none.
+        let wants_assets = match &app.source_kind {
+            SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => true,
+            SourceKind::External { .. } => !matches!(app.install.kind, InstallType::None),
+            _ => false,
+        };
         if !wants_assets {
             return Ok(None);
         }
-        let re = match &app.source_kind {
-            SourceKind::GithubReleases(c) => c.asset_regex.as_deref(),
-            SourceKind::HtmlLinks(_) => None,
-            _ => None,
-        };
-        let matched: Vec<_> = match re {
-            Some(rx) => {
-                let rx = regex::Regex::new(rx).context("bad asset_regex")?;
-                target
-                    .assets
-                    .iter()
-                    .filter(|a| rx.is_match(&a.name))
-                    .collect()
-            }
-            None => target.assets.iter().collect(),
-        };
-        match matched.into_iter().next() {
-            Some(a) => Ok(Some(a.clone())),
-            None if target.assets.is_empty() => bail!(
+        if target.assets.is_empty() {
+            bail!(
                 "app '{}' expects downloadable assets but release '{}' had none",
                 app.id,
                 target.version
+            );
+        }
+        let rule = app.asset_rule()?;
+        let matched =
+            crate::asset_selector::candidates(rule.as_ref(), &target.assets, &target.version);
+        match (matched.len(), rule) {
+            (0, Some(rule)) => bail!(
+                "no asset of release '{}' matches {} '{}' for app '{}'; candidates: {}",
+                target.version,
+                rule.kind_label(),
+                rule.describe(),
+                app.id,
+                asset_names(&target.assets)
             ),
-            None => bail!(
-                "no asset of release '{}' matches asset_regex for app '{}'",
+            (0, None) => bail!(
+                "no asset of release '{}' is available for app '{}'",
                 target.version,
                 app.id
+            ),
+            (1, _) => Ok(Some(matched[0].clone())),
+            // External provider plugins choose their own first asset; their
+            // contract predates configurable selection and has no rule key.
+            (_, None) if matches!(app.source_kind, SourceKind::External { .. }) => {
+                Ok(Some(matched[0].clone()))
+            }
+            (count, Some(rule)) => bail!(
+                "release '{}' has {count} assets matching {} '{}' for app '{}' ({}); \
+                 refusing to pick the first; make the rule more specific",
+                target.version,
+                rule.kind_label(),
+                rule.describe(),
+                app.id,
+                matched
+                    .iter()
+                    .map(|asset| asset.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            (count, None) => bail!(
+                "release '{}' has {count} downloadable assets for app '{}' and no \
+                 asset_selector or asset_regex; refusing to guess (candidates: {})",
+                target.version,
+                app.id,
+                asset_names(&target.assets)
             ),
         }
     }
@@ -2292,6 +2319,18 @@ impl Engine {
 fn app_key(id: &str) -> String {
     use sha2::{Digest as _, Sha256};
     hex::encode(Sha256::digest(id.as_bytes()))
+}
+
+fn asset_names(assets: &[provider::Asset]) -> String {
+    if assets.is_empty() {
+        "none".into()
+    } else {
+        assets
+            .iter()
+            .map(|asset| asset.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Thin wrapper so both install paths share the desktop writer call.

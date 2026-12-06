@@ -630,6 +630,10 @@ pub struct GithubReleasesCfg {
     pub tag_regex: Option<String>,
     #[serde(default)]
     pub asset_regex: Option<String>,
+    /// Reusable, anchored filename rule generated from a confirmed asset.
+    /// Mutually exclusive with `asset_regex`.
+    #[serde(default)]
+    pub asset_selector: Option<String>,
     #[serde(default)]
     pub include_prereleases: bool,
     #[serde(default = "d_gh_api_base")]
@@ -856,6 +860,22 @@ impl AppFile {
         }
     }
 
+    /// The configured artifact selection rule, if any. GitHub releases may
+    /// carry a reusable `asset_selector` or a hand-authored `asset_regex`;
+    /// other providers leave selection to their contract.
+    pub fn asset_rule(&self) -> Result<Option<crate::asset_selector::AssetRule>> {
+        match &self.source_kind {
+            SourceKind::GithubReleases(cfg) => match (&cfg.asset_regex, &cfg.asset_selector) {
+                (Some(regex), _) => Ok(Some(crate::asset_selector::AssetRule::regex(regex)?)),
+                (None, Some(selector)) => {
+                    Ok(Some(crate::asset_selector::AssetRule::selector(selector)?))
+                }
+                (None, None) => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// Two-pass parse of one app definition file. The format is inferred from
     /// the extension of `path_for_errors`, which is otherwise used only for
     /// error messages; the caller enforces filename/id.
@@ -950,6 +970,22 @@ impl AppFile {
                 )
             }
         };
+
+        if let SourceKind::GithubReleases(cfg) = &source_kind {
+            match (&cfg.asset_regex, &cfg.asset_selector) {
+                (Some(_), Some(_)) => bail!(
+                    "{path_for_errors}: asset_regex and asset_selector cannot both be set; \
+                     remove asset_regex to use the reusable selector, or remove asset_selector \
+                     to keep the hand-authored filter"
+                ),
+                (_, Some(selector)) => {
+                    crate::asset_selector::Selector::parse(selector).map_err(|e| {
+                        anyhow::anyhow!("{path_for_errors}: invalid asset_selector: {e:#}")
+                    })?;
+                }
+                _ => {}
+            }
+        }
 
         Ok(AppFile {
             id,
@@ -1061,6 +1097,48 @@ mod tests {
         }
         assert_eq!(app.install.kind, InstallType::Appimage);
         assert_eq!(app.install.desktop.as_ref().unwrap().name, "FreeCAD");
+    }
+
+    #[test]
+    fn github_asset_selector_parses_and_conflicts_with_regex() {
+        let selector = r#"
+            id = "demo"
+            provider = "github-releases"
+            repo = "demo/app"
+            asset_selector = 'Example-{version}-{os:linux}-{arch:x86_64}.AppImage'
+
+            [install]
+            type = "appimage"
+        "#;
+        let app = AppFile::parse(selector, "apps.d/demo.toml").unwrap();
+        let rule = app.asset_rule().unwrap().unwrap();
+        assert_eq!(rule.kind_label(), "asset_selector");
+        assert!(rule.matches("Example-1.2.4-linux-amd64.AppImage", "1.2.4"));
+        assert!(!rule.matches("Example-1.2.4-linux-aarch64.AppImage", "1.2.4"));
+
+        let both = r#"
+            id = "demo"
+            provider = "github-releases"
+            repo = "demo/app"
+            asset_regex = 'x'
+            asset_selector = 'x-{version}.AppImage'
+
+            [install]
+            type = "appimage"
+        "#;
+        let err = AppFile::parse(both, "apps.d/demo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot both be set"), "{err}");
+
+        let bad = selector.replace("{arch:x86_64}", "{arch:sparc}");
+        let err = AppFile::parse(&bad, "apps.d/demo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid asset_selector") && err.contains("sparc"),
+            "{err}"
+        );
     }
 
     #[test]
