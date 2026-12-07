@@ -159,6 +159,73 @@ source-build applies `ref_regex` to both Git and GitHub results.
 - [x] Evaluate whether mixed comparison classes should produce an actionable diagnostic rather than relying solely on users to configure provider filters.
 - [x] Keep each configured app's release format constrained where possible, preserving the original tag passed to fetch and apply operations.
 
+### P2 — Stronger file-hash verification
+
+Artifact verification is SHA-256-only and depends on narrow metadata parsing.
+GitHub accepts the API `digest` field or an exactly named `<asset>.sha256` /
+`SHA256SUMS` sibling, but the sidecar must contain a filename line that matches
+character for character. `html-links` probes only an explicitly configured
+suffix and takes the first token of the first line. External-provider digests
+are compared verbatim, so an uppercase or unprefixed value becomes a
+misleading mismatch. Sidecar reads are unbounded in the GitHub and
+`html-links` paths. The engine ignores provider-declared asset size and hashes
+the completed download twice: synchronously for the `download_done` event,
+then again for the digest gate. Installed files are hashed into the ownership
+manifest, but no command checks them later, and copy-only installs are not
+compared with the download that was verified.
+
+- [ ] Normalize digest values at ingestion. Require an explicit algorithm tag,
+  accept at least `sha256` and `sha512`, lowercase hex, and reject malformed,
+  unsupported, or weak digests with a provider-specific error instead of
+  letting them reach the comparison as a mismatch. Use the same parser for
+  GitHub, `html-links`, external providers, and self-update sidecars.
+- [ ] Accept common checksum-file shapes: GNU `<hex>  <name>` and
+  `<hex> *<name>`, BSD `SHA256 (<name>) = <hex>`, a bare digest in a sidecar
+  whose filename already identifies the asset, CRLF, UTF-8 BOM, `./` and
+  directory prefixes, and case-insensitive asset/sidecar names. Match the full
+  asset name before its basename; fail closed on duplicate entries with
+  conflicting digests or ambiguous basenames.
+- [ ] Discover checksum siblings beyond the current exact names, for example
+  `<asset>.sha256sum`, `SHA256SUMS.txt`, and `checksums.txt`, while keeping
+  signatures and SBOMs out of executable selection. Apply the bounded sidecar
+  read used by self-update to every checksum fetch.
+- [ ] Verify provider-declared asset size together with the digest when a
+  provider supplies it, including ordinary GitHub and `html-links` updates;
+  report size mismatches distinctly rather than treating them as generic
+  download failures.
+- [ ] Keep hash work bounded: hash bytes as they are written for fresh
+  downloads, keep an incremental file read for resumed downloads, and avoid
+  blocking the async executor with a synchronous full-file pass. Reuse one
+  hash result for verification and the `download_done` event instead of
+  hashing the download twice.
+- [ ] Record verification provenance in history: algorithm, expected and
+  actual digest, size, and whether the digest came from the provider API, a
+  sibling sidecar, or an external plugin. Preserve compatibility with the
+  existing `verify_failed` event and add a success event for auditability.
+- [ ] Add a non-mutating installed-file verification path (for example
+  `updatium verify <id>`) that re-hashes ownership-manifest entries and reports
+  unchanged, modified, missing, and foreign paths with JSON output and
+  meaningful exit statuses. It must not repair, overwrite, or delete anything.
+- [ ] Where the install shape publishes a direct file (AppImage and other
+  copy-only installers), compare the published file's hash with the verified
+  download digest before recording ownership, and fail rather than record a
+  corrupt copy. Keep archive extraction and source builds on their existing
+  member and commit checks instead of inventing a whole-tree digest.
+- [ ] Cover sidecar variants and encodings, bare-digest sidecars, duplicate and
+  conflicting entries, unknown and weak algorithms, size and digest mismatch,
+  malformed external-plugin digests, bounded large-file hashing, and the
+  installed-file verifier in isolated tests. Assert CLI JSON output and exit
+  statuses for a modified and a missing installed file.
+- [ ] Document supported checksum formats and algorithms, size enforcement,
+  sidecar trust limits (a same-origin checksum does not authenticate a
+  compromised host), and the difference between download verification and
+  installed-file verification.
+
+**Success:** every supported provider and install shape discovers, normalizes,
+and enforces published checksums consistently; malformed or ambiguous
+metadata fails closed with an actionable diagnostic; and users can verify
+installed files against recorded hashes without any mutation.
+
 ## Completed initial-review work
 
 The checked items below remain completed. Their original priorities are retained
