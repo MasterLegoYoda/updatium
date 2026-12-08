@@ -204,6 +204,11 @@ esac
         "untagged",
         &script("untagged", &"a".repeat(64)),
     );
+    write_stub(
+        &g.home.providers_d(),
+        "malformed",
+        &script("malformed", &format!("sha256:{}", "z".repeat(64))),
+    );
     let reg = registry(&g);
     let check = |name: &str| {
         let prov = registry_lookup_ok(&reg, &format!("external:{name}"));
@@ -232,6 +237,7 @@ esac
     for (name, snippet) in [
         ("weak", "unsupported or weak checksum algorithm"),
         ("untagged", "no algorithm tag"),
+        ("malformed", "not hexadecimal"),
     ] {
         let err = check(name).await.unwrap_err();
         let err = format!("{err:#}");

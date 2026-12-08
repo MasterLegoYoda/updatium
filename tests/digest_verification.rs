@@ -101,6 +101,13 @@ target = "{}"
         "{:?}",
         ok.actions
     );
+    assert!(
+        ok.actions
+            .iter()
+            .any(|action| action == "published copy verified for app-1.0.0.AppImage"),
+        "{:?}",
+        ok.actions
+    );
     let events = engine.history(Some("ok"), 100).unwrap();
     let verified = events
         .iter()

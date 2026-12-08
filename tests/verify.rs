@@ -111,6 +111,11 @@ fn verification_reports_drift_without_repairing_anything() {
         report["files"][0]["status"], "modified",
         "CLI JSON must carry per-file status"
     );
+    assert_eq!(report["files"][0]["expected_fingerprint"], original);
+    assert!(
+        report["files"][0]["actual_fingerprint"].is_string(),
+        "{report}"
+    );
     assert_eq!(std::fs::read(&managed).unwrap(), b"tampered");
 
     let foreign = root.join("unknown");
@@ -134,6 +139,11 @@ fn verification_reports_drift_without_repairing_anything() {
     assert_eq!(code, 2, "{report}");
     assert_eq!(report["counts"]["missing"], 1);
     assert_eq!(report["files"][0]["status"], "missing");
+    assert_eq!(report["files"][0]["expected_fingerprint"], original);
+    assert!(
+        report["files"][0]["actual_fingerprint"].is_null(),
+        "{report}"
+    );
     assert!(!managed.exists(), "verification must not recreate files");
 }
 

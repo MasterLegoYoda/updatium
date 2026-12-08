@@ -168,10 +168,12 @@ read, and enforces provider-declared asset sizes with a distinct diagnostic.
 Malformed, weak, or ambiguous checksum metadata fails closed. Downloads hash
 bytes as they are written (seeding from the retained prefix when resuming), so
 verification and the `download_done` record share one pass. Verification now
-records algorithm, expected/actual digest, size, and digest source, and
-`updatium verify <id>` re-hashes ownership-manifest entries without mutation.
-The remaining open items cover copy-only post-install comparison, broader test
-coverage, and documentation.
+records algorithm, expected/actual digest, size, and digest source,
+`updatium verify <id>` re-hashes ownership-manifest entries without mutation,
+and copy-only AppImage publication is re-hashed against the verified download
+before ownership is recorded. The checksum formats, declared-size checks,
+sidecar trust limits, and the distinction between download verification and
+installed-file verification are documented in the README.
 
 - [x] Normalize digest values at ingestion. Require an explicit algorithm tag,
   accept at least `sha256` and `sha512`, lowercase hex, and reject malformed,
@@ -205,17 +207,17 @@ coverage, and documentation.
   `updatium verify <id>`) that re-hashes ownership-manifest entries and reports
   unchanged, modified, missing, and foreign paths with JSON output and
   meaningful exit statuses. It must not repair, overwrite, or delete anything.
-- [ ] Where the install shape publishes a direct file (AppImage and other
+- [x] Where the install shape publishes a direct file (AppImage and other
   copy-only installers), compare the published file's hash with the verified
   download digest before recording ownership, and fail rather than record a
   corrupt copy. Keep archive extraction and source builds on their existing
   member and commit checks instead of inventing a whole-tree digest.
-- [ ] Cover sidecar variants and encodings, bare-digest sidecars, duplicate and
+- [x] Cover sidecar variants and encodings, bare-digest sidecars, duplicate and
   conflicting entries, unknown and weak algorithms, size and digest mismatch,
   malformed external-plugin digests, bounded large-file hashing, and the
   installed-file verifier in isolated tests. Assert CLI JSON output and exit
   statuses for a modified and a missing installed file.
-- [ ] Document supported checksum formats and algorithms, size enforcement,
+- [x] Document supported checksum formats and algorithms, size enforcement,
   sidecar trust limits (a same-origin checksum does not authenticate a
   compromised host), and the difference between download verification and
   installed-file verification.
@@ -390,24 +392,37 @@ including surviving subprocesses and shared external paths, are in the README.
 
 ### P2 file-hash verification completion
 
-- The full `cargo test` suite passed: 173 library tests plus every integration
+- The full `cargo test` suite passed: 174 library tests plus every integration
   suite, including `digest_verification` (5), `net` (16), `verify` (2),
   `providers` (7), `external_plugin` (6), `engine` (9), `large_digest` (1),
   `ownership` (5), `self_update_binary` (9), and `self_update` (8).
-- `net` proves fresh downloads hash the bytes as they are written and resumed
-  downloads hash the retained prefix plus appended bytes for both SHA-256 and
-  SHA-512.
+- The AppImage published-copy gate is exercised twice: an isolated engine test
+  proves matching provider or streamed SHA-256 references pass and a tampered
+  installed file records `verify_failed` with `kind: published_mismatch`; the
+  SHA-512 integration test asserts the `published copy verified` action and a
+  recorded install. Hashing runs through the `spawn_blocking` helper.
+- The `net` suite proves fresh downloads hash the bytes as they are written and
+  resumed downloads hash the retained prefix plus appended bytes for both
+  SHA-256 and SHA-512.
 - `verify` drives the built CLI with `--json`: clean state exits 0 and reports
-  `ok`; a modified file and a removed file each exit 2 with per-path statuses
-  and counts; verification leaves modified files and missing files untouched.
-  A recorded installation without an ownership manifest exits 2 without
-  mutation.
+  `ok`; a modified file and a removed file each exit 2 with per-path statuses,
+  expected/actual fingerprints, and counts; verification leaves modified files
+  and missing files untouched. A recorded installation without an ownership
+  manifest exits 2 without mutation.
 - `digest_verification` asserts `verify_ok` provenance (`sha512`, expected and
   actual digest, size, and `sidecar` source), and that size failures record no
   verification success. Provider tests assert `provider_api`, `sidecar`, and
-  `external_plugin` digest sources.
+  `external_plugin` digest sources, including malformed external-plugin hex.
+- The README now documents the accepted algorithms and tagged/untagged values,
+  GNU/BSD/bare formats and encodings, GitHub sibling order versus the single
+  `html-links` suffix probe, the 1 MiB sidecar cap, declared-size enforcement,
+  `digest_policy` behavior, sidecar trust limits, and the difference between
+  update-time download verification and local installed-file verification.
+  `updatium verify --help` identifies the check as local.
 - No live upstream, package manager, or real installation was touched. No
-  power-loss simulation was performed.
+  power-loss simulation was performed. One full-suite run hit a transient
+  `ETXTBSY` in the pre-existing `failed_activation_keeps_the_previous_installation_usable`
+  test; the library suite and the subsequent full run passed.
 
 ### Earlier implementation verification
 

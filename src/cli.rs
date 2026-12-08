@@ -154,7 +154,7 @@ pub enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Re-hash recorded installation files without modifying anything
+    /// Re-hash recorded installation files locally without modifying anything
     Verify {
         /// App identifier
         id: String,

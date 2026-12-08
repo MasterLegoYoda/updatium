@@ -1271,7 +1271,68 @@ impl Engine {
         };
         *effects_started = true;
         let outcome = inst.install(&ctx).await?;
+        // Copy-only publication can fail independently of the download (for
+        // example a truncated local copy). Verify the bytes that actually
+        // landed before ownership or installed state is recorded. Archive and
+        // source-build shapes keep their member/commit checks.
+        if matches!(app.install.kind, InstallType::Appimage) {
+            let published = outcome
+                .exec_hint
+                .as_deref()
+                .context("appimage installer did not report the published file")?;
+            self.verify_published_copy(
+                &app.id,
+                &asset.name,
+                published,
+                expected_digest.as_ref(),
+                &downloaded_sha256,
+            )
+            .await?;
+            rep.actions
+                .push(format!("published copy verified for {}", asset.name));
+        }
         self.finalize_installer_outcome(app, outcome, rep)
+    }
+
+    /// Confirm a copy-only installer published exactly the bytes that passed
+    /// the download digest gate. The reference is the provider digest when
+    /// present; otherwise the SHA-256 computed while downloading. Hashing runs
+    /// off the async executor.
+    async fn verify_published_copy(
+        &self,
+        app_id: &str,
+        asset: &str,
+        path: &Path,
+        expected: Option<&hash::Digest>,
+        downloaded_sha256: &str,
+    ) -> Result<()> {
+        let (algorithm, expected_hex) = match expected {
+            Some(digest) => (digest.algorithm, digest.hex.as_str()),
+            None => (hash::DigestAlgorithm::Sha256, downloaded_sha256),
+        };
+        let actual = hash::digest_file_async(path, algorithm)
+            .await
+            .with_context(|| format!("hashing published file {}", path.display()))?;
+        if actual != expected_hex {
+            let expected = format!("{}:{expected_hex}", algorithm.tag());
+            let actual = format!("{}:{actual}", algorithm.tag());
+            let detail = serde_json::json!({
+                "kind": "published_mismatch",
+                "algorithm": algorithm.tag(),
+                "expected": expected,
+                "actual": actual,
+                "asset": asset,
+                "path": path.display().to_string(),
+            })
+            .to_string();
+            self.store
+                .event("verify_failed", Some(app_id), Some(&detail))?;
+            bail!(
+                "published copy {} does not match the verified download: expected {expected}, got {actual}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Clone (first time) or fetch an existing checkout, then detach onto the
@@ -2553,4 +2614,61 @@ fn desktop_entry_write(
     terminal: bool,
 ) -> Result<PathBuf> {
     crate::desktop::write_desktop(dir, id, name, exec_path, icon, categories, terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest as _, Sha256};
+
+    fn sha256(bytes: &[u8]) -> String {
+        hex::encode(Sha256::digest(bytes))
+    }
+
+    #[tokio::test]
+    async fn published_copy_must_match_the_verified_download() {
+        let home = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Some(home.path())).unwrap();
+        let path = home.path().join("demo.AppImage");
+        std::fs::write(&path, b"payload").unwrap();
+        let downloaded = sha256(b"payload");
+
+        // Without a provider digest the streamed download SHA-256 is the
+        // reference.
+        engine
+            .verify_published_copy("demo", "demo.AppImage", &path, None, &downloaded)
+            .await
+            .unwrap();
+
+        let expected = hash::Digest::parse(&format!("sha256:{downloaded}")).unwrap();
+        engine
+            .verify_published_copy("demo", "demo.AppImage", &path, Some(&expected), &downloaded)
+            .await
+            .unwrap();
+
+        std::fs::write(&path, b"tampered").unwrap();
+        let error = engine
+            .verify_published_copy("demo", "demo.AppImage", &path, Some(&expected), &downloaded)
+            .await
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("does not match the verified download"),
+            "{error}"
+        );
+
+        let events = engine.history(Some("demo"), 20).unwrap();
+        let detail = events
+            .iter()
+            .find(|event| event.kind == "verify_failed")
+            .and_then(|event| event.detail.as_deref())
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(detail["kind"], "published_mismatch");
+        assert_eq!(detail["algorithm"], "sha256");
+        assert_eq!(detail["expected"], format!("sha256:{downloaded}"));
+        assert_eq!(detail["actual"], format!("sha256:{}", sha256(b"tampered")));
+        assert_eq!(detail["asset"], "demo.AppImage");
+        assert_eq!(detail["path"], path.display().to_string());
+    }
 }
