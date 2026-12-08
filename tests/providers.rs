@@ -6,7 +6,7 @@ use updatium::config::{AppSource, GithubReleasesCfg, HtmlLinksCfg, SourceKind};
 use updatium::net;
 use updatium::provider::github_releases::GithubReleases;
 use updatium::provider::html_links::HtmlLinks;
-use updatium::provider::{Provider, Release};
+use updatium::provider::{DigestSource, Provider, Release};
 
 fn app(kind: SourceKind, insecure_http: bool) -> AppSource {
     AppSource {
@@ -144,6 +144,11 @@ async fn github_pagination_filters_and_digests() {
         r180.assets[0].digest_hex(),
         Some(sha(b"fixture-appimage-bytes-1.8.0").as_str())
     );
+    assert_eq!(
+        r210.assets[0].digest_source,
+        Some(DigestSource::ProviderApi)
+    );
+    assert_eq!(r180.assets[0].digest_source, Some(DigestSource::Sidecar));
 
     // Pagination: page 2 exists and is empty; provider must terminate cleanly
     // (implicit) and page-2-only tags never appear (explicit).
@@ -232,6 +237,10 @@ async fn html_links_scrapes_and_resolves() {
     assert_eq!(
         poisoned.assets[0].digest_hex(),
         Some(sha(b"totally-different-bytes").as_str())
+    );
+    assert_eq!(
+        poisoned.assets[0].digest_source,
+        Some(DigestSource::Sidecar)
     );
 
     // Missing sidecar = no digest, not an error.

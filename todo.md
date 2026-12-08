@@ -161,48 +161,47 @@ source-build applies `ref_regex` to both Git and GitHub results.
 
 ### P2 — Stronger file-hash verification
 
-Artifact verification is SHA-256-only and depends on narrow metadata parsing.
-GitHub accepts the API `digest` field or an exactly named `<asset>.sha256` /
-`SHA256SUMS` sibling, but the sidecar must contain a filename line that matches
-character for character. `html-links` probes only an explicitly configured
-suffix and takes the first token of the first line. External-provider digests
-are compared verbatim, so an uppercase or unprefixed value becomes a
-misleading mismatch. Sidecar reads are unbounded in the GitHub and
-`html-links` paths. The engine ignores provider-declared asset size and hashes
-the completed download twice: synchronously for the `download_done` event,
-then again for the digest gate. Installed files are hashed into the ownership
-manifest, but no command checks them later, and copy-only installs are not
-compared with the download that was verified.
+Artifact verification parses and normalizes `sha256`/`sha512` digests at
+ingestion, accepts common GNU, BSD, and bare checksum-file shapes, discovers
+checksum siblings beyond exact `<asset>.sha256` names, bounds every sidecar
+read, and enforces provider-declared asset sizes with a distinct diagnostic.
+Malformed, weak, or ambiguous checksum metadata fails closed. Downloads hash
+bytes as they are written (seeding from the retained prefix when resuming), so
+verification and the `download_done` record share one pass. Verification now
+records algorithm, expected/actual digest, size, and digest source, and
+`updatium verify <id>` re-hashes ownership-manifest entries without mutation.
+The remaining open items cover copy-only post-install comparison, broader test
+coverage, and documentation.
 
-- [ ] Normalize digest values at ingestion. Require an explicit algorithm tag,
+- [x] Normalize digest values at ingestion. Require an explicit algorithm tag,
   accept at least `sha256` and `sha512`, lowercase hex, and reject malformed,
   unsupported, or weak digests with a provider-specific error instead of
   letting them reach the comparison as a mismatch. Use the same parser for
   GitHub, `html-links`, external providers, and self-update sidecars.
-- [ ] Accept common checksum-file shapes: GNU `<hex>  <name>` and
+- [x] Accept common checksum-file shapes: GNU `<hex>  <name>` and
   `<hex> *<name>`, BSD `SHA256 (<name>) = <hex>`, a bare digest in a sidecar
   whose filename already identifies the asset, CRLF, UTF-8 BOM, `./` and
   directory prefixes, and case-insensitive asset/sidecar names. Match the full
   asset name before its basename; fail closed on duplicate entries with
   conflicting digests or ambiguous basenames.
-- [ ] Discover checksum siblings beyond the current exact names, for example
+- [x] Discover checksum siblings beyond the current exact names, for example
   `<asset>.sha256sum`, `SHA256SUMS.txt`, and `checksums.txt`, while keeping
   signatures and SBOMs out of executable selection. Apply the bounded sidecar
   read used by self-update to every checksum fetch.
-- [ ] Verify provider-declared asset size together with the digest when a
+- [x] Verify provider-declared asset size together with the digest when a
   provider supplies it, including ordinary GitHub and `html-links` updates;
   report size mismatches distinctly rather than treating them as generic
   download failures.
-- [ ] Keep hash work bounded: hash bytes as they are written for fresh
+- [x] Keep hash work bounded: hash bytes as they are written for fresh
   downloads, keep an incremental file read for resumed downloads, and avoid
   blocking the async executor with a synchronous full-file pass. Reuse one
   hash result for verification and the `download_done` event instead of
   hashing the download twice.
-- [ ] Record verification provenance in history: algorithm, expected and
+- [x] Record verification provenance in history: algorithm, expected and
   actual digest, size, and whether the digest came from the provider API, a
   sibling sidecar, or an external plugin. Preserve compatibility with the
   existing `verify_failed` event and add a success event for auditability.
-- [ ] Add a non-mutating installed-file verification path (for example
+- [x] Add a non-mutating installed-file verification path (for example
   `updatium verify <id>`) that re-hashes ownership-manifest entries and reports
   unchanged, modified, missing, and foreign paths with JSON output and
   meaningful exit statuses. It must not repair, overwrite, or delete anything.
@@ -388,6 +387,27 @@ including surviving subprocesses and shared external paths, are in the README.
   `allow_insecure_http`; no live GitHub API, real repository, or real
   installation was touched. The `self_update` suites and the interactive
   menu were not re-run in this pass.
+
+### P2 file-hash verification completion
+
+- The full `cargo test` suite passed: 173 library tests plus every integration
+  suite, including `digest_verification` (5), `net` (16), `verify` (2),
+  `providers` (7), `external_plugin` (6), `engine` (9), `large_digest` (1),
+  `ownership` (5), `self_update_binary` (9), and `self_update` (8).
+- `net` proves fresh downloads hash the bytes as they are written and resumed
+  downloads hash the retained prefix plus appended bytes for both SHA-256 and
+  SHA-512.
+- `verify` drives the built CLI with `--json`: clean state exits 0 and reports
+  `ok`; a modified file and a removed file each exit 2 with per-path statuses
+  and counts; verification leaves modified files and missing files untouched.
+  A recorded installation without an ownership manifest exits 2 without
+  mutation.
+- `digest_verification` asserts `verify_ok` provenance (`sha512`, expected and
+  actual digest, size, and `sidecar` source), and that size failures record no
+  verification success. Provider tests assert `provider_api`, `sidecar`, and
+  `external_plugin` digest sources.
+- No live upstream, package manager, or real installation was touched. No
+  power-loss simulation was performed.
 
 ### Earlier implementation verification
 

@@ -1205,6 +1205,7 @@ mod tests {
             url: url::Url::parse(&format!("https://example.com/{name}")).unwrap(),
             size: None,
             digest: None,
+            digest_source: None,
         }
     }
 
@@ -1405,6 +1406,7 @@ mod tests {
                 .unwrap(),
             size: None,
             digest: None,
+            digest_source: None,
         };
         let full = Selector::parse("https://example.com/releases/{version}/tool.AppImage").unwrap();
         assert!(full.matches_asset(&asset, "1.2.3"));
@@ -1444,6 +1446,7 @@ mod tests {
                     .unwrap(),
                 size: None,
                 digest: None,
+                digest_source: None,
             },
         ];
         let selection = select(Some(rule), &ambiguous, "1.2.3", Some(AssetFallback::First));

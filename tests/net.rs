@@ -1,8 +1,10 @@
 //! Downloader behavior against the fixture server.
 mod common;
 
+use sha2::{Digest as _, Sha256, Sha512};
 use std::time::Duration;
-use updatium::net::{DownloadOpts, build_client, download};
+use updatium::hash::DigestAlgorithm;
+use updatium::net::{DownloadOpts, build_client, download, download_hashed};
 
 fn opts(max_bytes: u64, timeout: Duration) -> DownloadOpts {
     DownloadOpts {
@@ -30,6 +32,57 @@ async fn downloads_exact_bytes_and_final_name() {
         std::fs::read(&dest).unwrap(),
         b"fixture-appimage-bytes-1.8.0".to_vec()
     );
+}
+
+#[tokio::test]
+async fn hashed_download_matches_streamed_fresh_bytes() {
+    let (base, _guard) = common::spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = url::Url::parse(&format!("{base}/dl/app-1.8.0-x86_64.AppImage")).unwrap();
+    let bytes = b"fixture-appimage-bytes-1.8.0";
+    let outcome = download_hashed(
+        &build_client().unwrap(),
+        &url,
+        dir.path(),
+        &opts(1024 * 1024, Duration::from_secs(60)),
+        Some(DigestAlgorithm::Sha512),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.size, bytes.len() as u64);
+    assert_eq!(outcome.sha256, hex::encode(Sha256::digest(bytes)));
+    let sha512 = hex::encode(Sha512::digest(bytes));
+    assert_eq!(outcome.sha512.as_deref(), Some(sha512.as_str()));
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn hashed_download_covers_resumed_prefix_and_appended_bytes() {
+    let (url, server) = scripted_server(vec![
+        INTERRUPTED,
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\nETag: \"v1\"\r\nConnection: close\r\n\r\ndef",
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = build_client().unwrap();
+    let opts = opts(100, Duration::from_secs(5));
+    assert!(download(&client, &url, dir.path(), &opts).await.is_err());
+    let outcome = download_hashed(
+        &client,
+        &url,
+        dir.path(),
+        &opts,
+        Some(DigestAlgorithm::Sha512),
+    )
+    .await
+    .unwrap();
+    let bytes = b"abcdef";
+    assert_eq!(outcome.size, bytes.len() as u64);
+    assert_eq!(outcome.sha256, hex::encode(Sha256::digest(bytes)));
+    let sha512 = hex::encode(Sha512::digest(bytes));
+    assert_eq!(outcome.sha512.as_deref(), Some(sha512.as_str()));
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+    server.await.unwrap();
 }
 
 #[tokio::test]

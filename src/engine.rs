@@ -32,6 +32,46 @@ pub struct RemovalPreview {
     pub limitations: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedFileStatus {
+    Unchanged,
+    Modified,
+    Missing,
+    Foreign,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifiedFile {
+    pub path: PathBuf,
+    pub status: VerifiedFileStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_fingerprint: Option<String>,
+    pub installation: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct VerifyCounts {
+    pub unchanged: usize,
+    pub modified: usize,
+    pub missing: usize,
+    pub foreign: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VerifyReport {
+    pub app: String,
+    pub manifest: bool,
+    pub install_target: Option<PathBuf>,
+    pub files: Vec<VerifiedFile>,
+    pub counts: VerifyCounts,
+    pub ok: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Status {
     NeverChecked,
@@ -1067,6 +1107,12 @@ impl Engine {
             None => bail!("app '{}' requires assets but none resolved", app.id),
         };
 
+        let expected_digest = asset
+            .digest
+            .as_deref()
+            .map(hash::Digest::parse)
+            .transpose()
+            .with_context(|| format!("digest for {} is not usable", asset.name))?;
         let opts = DownloadOpts {
             max_bytes: self.global.max_download_mb.saturating_mul(1024 * 1024),
             timeout: std::time::Duration::from_secs(self.global.download_timeout_secs),
@@ -1074,15 +1120,20 @@ impl Engine {
         };
         progress(UpdateProgress::Stage("Downloading"));
         let http = self.app_http(app)?;
-        let download_path = net::download_with_progress(
+        let downloaded = net::download_hashed_with_progress(
             &http,
             &asset.url,
             &self.home.downloads().join(app_key(&app.id)),
             &opts,
+            expected_digest.as_ref().map(|digest| digest.algorithm),
             &|downloaded, total| progress(UpdateProgress::Download { downloaded, total }),
         )
         .await
         .context("downloading asset")?;
+        let download_path = downloaded.path;
+        let downloaded_size = downloaded.size;
+        let downloaded_sha256 = downloaded.sha256;
+        let downloaded_sha512 = downloaded.sha512;
         self.store.event(
             "download_done",
             Some(&app.id),
@@ -1091,16 +1142,39 @@ impl Engine {
                     "asset": asset.name,
                     "url": asset.url.to_string(),
                     "path": download_path.display().to_string(),
-                    "sha256": ownership::sha256_file(&download_path)?
+                    "size": downloaded_size,
+                    "sha256": &downloaded_sha256,
                 })
                 .to_string(),
             ),
         )?;
         rep.actions.push(format!("downloaded {}", asset.name));
 
+        // Provider-declared size is checked before the digest so a truncated
+        // or substituted body is reported as a size mismatch, not as a generic
+        // download failure or a digest mismatch.
+        if let Some(expected) = asset.size {
+            let actual = downloaded_size;
+            if actual != expected {
+                let detail = serde_json::json!({
+                    "kind": "size_mismatch",
+                    "expected": expected,
+                    "actual": actual,
+                    "asset": asset.name,
+                })
+                .to_string();
+                self.store
+                    .event("verify_failed", Some(&app.id), Some(&detail))?;
+                bail!(
+                    "asset size mismatch for {}: expected {expected} bytes, got {actual}",
+                    asset.name
+                );
+            }
+        }
+
         // Step 4: digest gate.
         progress(UpdateProgress::Stage("Verifying"));
-        match (&asset.digest, app.digest_policy) {
+        match (expected_digest.as_ref(), app.digest_policy) {
             (None, DigestPolicy::Required) => {
                 bail!(
                     "digest policy 'required' but no digest available for {}",
@@ -1115,41 +1189,61 @@ impl Engine {
                 self.store.event(
                     "verify_failed",
                     Some(&app.id),
-                    Some(&serde_json::json!({"level": "warn", "detail": w}).to_string()),
+                    Some(
+                        &serde_json::json!({
+                            "kind": "digest_missing", "level": "warn", "detail": w
+                        })
+                        .to_string(),
+                    ),
                 )?;
                 rep.warnings.push(w);
             }
             (None, DigestPolicy::Off) => {
                 rep.actions.push("digest check skipped (off)".into());
             }
-            (Some(d), _) => {
-                use sha2::{Digest as _, Sha256};
-                use tokio::io::AsyncReadExt as _;
-                let mut file = tokio::fs::File::open(&download_path)
-                    .await
-                    .context("reading download")?;
-                let mut hasher = Sha256::new();
-                let mut buffer = [0u8; 64 * 1024];
-                loop {
-                    let n = file.read(&mut buffer).await.context("reading download")?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..n]);
-                }
-                let actual = format!("sha256:{}", hex::encode(hasher.finalize()));
-                if actual != *d {
+            (Some(expected), _) => {
+                let actual_hex = match expected.algorithm {
+                    hash::DigestAlgorithm::Sha256 => downloaded_sha256.as_str(),
+                    hash::DigestAlgorithm::Sha512 => downloaded_sha512
+                        .as_deref()
+                        .context("download did not produce the requested sha512 digest")?,
+                };
+                let actual = format!("{}:{actual_hex}", expected.algorithm.tag());
+                let digest_source = asset.digest_source.map(|source| source.as_str());
+                if actual_hex != expected.hex {
                     let detail = serde_json::json!({
-                        "expected": d, "actual": actual, "asset": asset.name
+                        "kind": "digest_mismatch",
+                        "algorithm": expected.algorithm.tag(),
+                        "expected": expected.to_string(),
+                        "actual": &actual,
+                        "size": downloaded_size,
+                        "asset": asset.name,
+                        "digest_source": digest_source,
                     })
                     .to_string();
                     self.store
                         .event("verify_failed", Some(&app.id), Some(&detail))?;
                     bail!(
-                        "digest mismatch for {}: expected {d}, got {actual}",
+                        "digest mismatch for {}: expected {expected}, got {actual}",
                         asset.name
                     );
                 }
+                self.store.event(
+                    "verify_ok",
+                    Some(&app.id),
+                    Some(
+                        &serde_json::json!({
+                            "kind": "verify_ok",
+                            "algorithm": expected.algorithm.tag(),
+                            "expected": expected.to_string(),
+                            "actual": actual,
+                            "size": downloaded_size,
+                            "asset": asset.name,
+                            "digest_source": digest_source,
+                        })
+                        .to_string(),
+                    ),
+                )?;
                 rep.actions.push(format!("digest verified {}", asset.name));
             }
         }
@@ -1970,6 +2064,123 @@ impl Engine {
     fn save_ownership(&self, id: &str, entries: &[ownership::Entry]) -> Result<()> {
         self.store
             .set_ownership_manifest(id, &serde_json::to_string(entries)?)
+    }
+
+    /// Re-hash recorded installation files and report drift without changing
+    /// anything on disk or in the database.
+    pub fn verify_installed(&self, id: &str) -> Result<VerifyReport> {
+        let manifest = self.store.ownership_manifest(id)?;
+        let install_target = self.store.install_target(id)?;
+        if manifest.is_none() && install_target.is_none() {
+            bail!("no recorded installation or ownership manifest for '{id}'");
+        }
+
+        let mut entries = std::collections::BTreeMap::<PathBuf, ownership::Entry>::new();
+        if let Some(raw) = &manifest {
+            let parsed: Vec<ownership::Entry> = serde_json::from_str(raw)
+                .with_context(|| format!("invalid ownership manifest for '{id}'"))?;
+            for entry in parsed {
+                entries
+                    .entry(entry.path.clone())
+                    .and_modify(|existing| existing.installation |= entry.installation)
+                    .or_insert(entry);
+            }
+        }
+
+        let mut files = Vec::new();
+        for (path, entry) in &entries {
+            let (status, actual_fingerprint, diagnostic) = match std::fs::symlink_metadata(path) {
+                Ok(_) => {
+                    let actual = ownership::fingerprint(path)?;
+                    if actual.as_deref() == Some(entry.fingerprint.as_str()) {
+                        (VerifiedFileStatus::Unchanged, actual, None)
+                    } else {
+                        let diagnostic = actual.is_none().then(|| {
+                            "path is not a regular file or link, or has an unsafe symlink ancestor"
+                                .to_string()
+                        });
+                        (VerifiedFileStatus::Modified, actual, diagnostic)
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (VerifiedFileStatus::Missing, None, None)
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspecting {}", path.display()));
+                }
+            };
+            files.push(VerifiedFile {
+                path: path.clone(),
+                status,
+                expected_fingerprint: Some(entry.fingerprint.clone()),
+                actual_fingerprint,
+                installation: entry.installation,
+                diagnostic,
+            });
+        }
+
+        if let Some((root, is_dir)) = &install_target {
+            if *is_dir {
+                if root
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.file_type().is_dir())
+                {
+                    for item in walkdir::WalkDir::new(root).follow_links(false).min_depth(1) {
+                        let item =
+                            item.with_context(|| format!("inspecting {}", root.display()))?;
+                        let owned = if item.file_type().is_dir() {
+                            entries.values().any(|entry| {
+                                entry.installation && entry.path.starts_with(item.path())
+                            })
+                        } else {
+                            entries.contains_key(item.path())
+                        };
+                        if !owned {
+                            files.push(VerifiedFile {
+                                path: item.path().to_path_buf(),
+                                status: VerifiedFileStatus::Foreign,
+                                expected_fingerprint: None,
+                                actual_fingerprint: None,
+                                installation: false,
+                                diagnostic: None,
+                            });
+                        }
+                    }
+                }
+            } else if root.symlink_metadata().is_ok() && !entries.contains_key(root) {
+                files.push(VerifiedFile {
+                    path: root.clone(),
+                    status: VerifiedFileStatus::Foreign,
+                    expected_fingerprint: None,
+                    actual_fingerprint: None,
+                    installation: false,
+                    diagnostic: None,
+                });
+            }
+        }
+
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut counts = VerifyCounts::default();
+        for file in &files {
+            match file.status {
+                VerifiedFileStatus::Unchanged => counts.unchanged += 1,
+                VerifiedFileStatus::Modified => counts.modified += 1,
+                VerifiedFileStatus::Missing => counts.missing += 1,
+                VerifiedFileStatus::Foreign => counts.foreign += 1,
+            }
+        }
+        let ok = manifest.is_some()
+            && counts.modified == 0
+            && counts.missing == 0
+            && counts.foreign == 0;
+        Ok(VerifyReport {
+            app: id.to_owned(),
+            manifest: manifest.is_some(),
+            install_target: install_target.map(|(path, _)| path),
+            files,
+            counts,
+            ok,
+        })
     }
 
     pub(crate) fn desktop_is_owned(&self, id: &str, path: &Path) -> Result<bool> {

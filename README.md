@@ -117,10 +117,11 @@ archive, candidate, or activation validation.
 
 Release mode selects the newest non-draft release (skipping prereleases unless
 `include_prereleases = true`), requires one exact asset for Linux on the host
-architecture (`x86_64` or `aarch64`), and requires a SHA-256 digest from the
-GitHub API or an adjacent `<asset>.sha256` sidecar. It downloads the archive,
-verifies the digest (and the asset size when the API provides it), and extracts
-only a root-level regular `updatium` member. A missing
+architecture (`x86_64` or `aarch64`), and requires a sha256 or sha512 digest
+from the GitHub API or a checksum sibling such as `<asset>.sha256`,
+`<asset>.sha256sum`, `SHA256SUMS.txt`, or `checksums.txt`. It downloads the
+archive, verifies the digest (and the asset size when the API provides it), and
+extracts only a root-level regular `updatium` member. A missing
 release, asset, digest, or API context makes `--source binary` fail without
 touching the executable; `auto` warns and falls back to a source build. A
 downloaded asset that fails candidate validation fails without replacing the
@@ -689,15 +690,19 @@ matches the tag, not the display name. Drafts always skipped. Asset selection
 uses the app-level `asset_selector` (recommended) or GitHub's `asset_regex`;
 they cannot be combined. A GitHub release with neither key must expose exactly
 one asset.
-Digests come from the asset `digest` field or a sibling
-`<asset>.sha256` / `SHA256SUMS` asset.
+Digests come from the asset `digest` field or a checksum sibling such as
+`<asset>.sha256`, `<asset>.sha256sum`, `SHA256SUMS.txt`, or `checksums.txt`.
+Common GNU, BSD, and bare-digest sidecars are accepted, names are matched
+case-insensitively, and malformed, weak, or ambiguous checksum metadata stops
+the check instead of being treated as “no digest”.
 
 **`html-links`** — `url`, `link_regex` (named group `href`),
 `version_capture` (named group `version`), optional `base_url`,
 `digest_suffix`. Every matching link becomes an asset for its captured version.
 The app-level `asset_selector` chooses one; without it, the historical
-lexicographically-largest URL per version is used. A missing sidecar is “no
-digest”, never an error.
+lexicographically-largest URL per version is used. Sidecar reads are bounded.
+A missing sidecar is “no digest”, never an error; an existing but malformed
+sidecar stops the check.
 
 **`command`** — `check_cmd` (argv; newline-separated versions on stdout),
 optional `apply_cmd` (`{version}` substituted; omit = track-only).
@@ -837,6 +842,7 @@ updatium untrack myapp                  # preview removing only its configuratio
 updatium untrack myapp --yes            # retain installation and state
 updatium uninstall myapp                # preview owned files and integration
 updatium uninstall myapp --yes          # keep configuration and history
+updatium verify myapp                   # re-hash recorded files; mutate nothing
 updatium cleanup myapp --downloads --staging
 updatium cleanup myapp --retained --yes # explicitly delete rollback snapshots
 ```
@@ -860,6 +866,13 @@ build/apply side effects, retained snapshots, caches, configuration, and
 history are not removed. Desktop entries created manually through Updatium are
 also recorded; existing unverified or modified entries are not overwritten or
 removed by its desktop command.
+
+`verify` re-hashes every path in the ownership manifest and reports it as
+`unchanged`, `modified`, `missing`, or `foreign` (present under the managed
+install target but not recorded). It never repairs, rewrites, or deletes
+anything. Exit `0` means every recorded path matched and no foreign paths were
+found; exit `2` means drift, foreign files, or no manifest; exit `1` is a
+setup/IO error. `--json` emits per-path statuses and counts.
 
 `cleanup` requires at least one category. `--downloads` selects completed
 downloads whose recorded SHA-256 still matches; legacy, changed, partial, and
@@ -886,6 +899,7 @@ updatium build-info [--json]
 updatium unpin <id>
 updatium untrack <id> [--yes]
 updatium uninstall <id> [--yes]
+updatium verify <id>
 updatium cleanup <id> [--downloads] [--staging] [--retained] [--yes]
 updatium rollback <id> (--list | [--version <version>] --yes)
 updatium approve <id> [--show-diff] [--yes]
@@ -939,9 +953,12 @@ Updatium process is using them before removing them.
   never a shell.
 * **HTTPS enforced** — every fetched URL must be https unless an app explicitly
   sets `allow_insecure_http = true`.
-* **Digest verification** — sha256 digests are checked in bounded memory by
-  streaming the downloaded file before installation; mismatch hard-stops with a
-  `verify_failed` event.
+* **Digest verification** — sha256 and sha512 digests are checked in bounded
+  memory by streaming the downloaded file before installation; mismatch
+  hard-stops with a `verify_failed` event. A provider-declared asset size is
+  checked first and reported as a distinct size mismatch. Successful checks
+  record `verify_ok` with the algorithm, expected and actual digest, size, and
+  digest source (provider API, sidecar, or external plugin).
 * **Build-script gate** — source builds hash `tracked_files`; any change stops
   the pipeline until a human approves (diffable snapshot kept).
 * **Archive safety** — zip/tar members are rejected on absolute paths, `..`
@@ -955,9 +972,10 @@ Updatium process is using them before removing them.
   our own symlinks pointing into this app's install tree; foreign files are
   never overwritten (reported as conflicts).
 * **Self-update trust** — release mode trusts the configured GitHub API for
-  release metadata and requires a SHA-256 digest, a matching asset size when
-  provided, and a root-level regular `updatium` archive member; it also validates the candidate
-  executable and compares source revisions before activation. Source mode
+  release metadata and requires a sha256 or sha512 digest, a matching asset size
+  when provided, and a root-level regular `updatium` archive member; it also
+  validates the candidate executable and compares source revisions before
+  activation. Source mode
   executes build scripts, build dependencies, and compiler code from the
   selected revision. Use only trusted HTTPS/SSH sources, API endpoints, and
   revisions, and review the resolved commit in the preview. Activation
@@ -977,6 +995,8 @@ inside `<config>/providers.d/`, becomes available as
 2. `check` — receives the app's remaining config as JSON on **stdin**, replies
    with `{"releases":[...]}` where each release matches
    `{version, published_at, assets:[{name,url,size,digest}]}` (snake_case).
+   `digest` must be tagged `sha256:<hex>` or `sha512:<hex>`; hex is normalized
+   to lowercase, and malformed, weak, or unsupported values fail the check.
 
 Nonzero exit fails the app's check with the stderr tail; timeout is 60 s.
 See `examples/provider-example.sh` for a working bash+python implementation.
@@ -1131,8 +1151,8 @@ A working end-to-end version of both halves lives in
   `install` calls get `timeout_secs` (default 600 s). Long builds belong in
   source-build apps, not installer plugins.
 * Every install attempt lands in `updatium history <id>` (`install_ok`,
-  `verify_failed`, …), so a failed plugin run leaves a trace even when its own
-  output is unhelpful.
+  `verify_ok`, `verify_failed`, …), so a failed plugin run leaves a trace even
+  when its own output is unhelpful.
 
 ## Development
 

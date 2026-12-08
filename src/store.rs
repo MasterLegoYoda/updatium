@@ -11,6 +11,7 @@ pub const EVENT_KINDS: &[&str] = &[
     "update_available",
     "download_done",
     "verify_failed",
+    "verify_ok",
     "script_changed",
     "approved",
     "install_started",

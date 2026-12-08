@@ -3,8 +3,10 @@
 //! app-level `asset_selector` (or the historical largest-URL fallback) decides
 //! which one is installed.
 
-use super::{Asset, Provider, Release};
+use super::{Asset, DigestSource, Provider, Release};
 use crate::config::{AppSource, SourceKind};
+use crate::hash::{Digest, MAX_CHECKSUM_BYTES, resolve_checksum};
+use crate::net;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -87,13 +89,17 @@ impl Provider for HtmlLinks {
                 .unwrap_or_default()
                 .to_string();
             let digest = match &cfg.digest_suffix {
-                Some(suffix) => probe_digest(http, &absolute, suffix).await,
+                Some(suffix) => probe_digest(http, &absolute, suffix, &name)
+                    .await
+                    .with_context(|| format!("probing a checksum for {name:?}"))?
+                    .map(|digest| digest.to_string()),
                 None => None,
             };
             assets.push(Asset {
                 name,
                 url: absolute,
                 size: None,
+                digest_source: digest.as_ref().map(|_| DigestSource::Sidecar),
                 digest,
             });
         }
@@ -112,25 +118,28 @@ impl Provider for HtmlLinks {
 }
 
 /// Try `<asset-url><suffix>`; a missing file (404 / fetch error) is simply no
-/// digest — never an error.
+/// digest. Existing but malformed checksum content is an error, and the read
+/// is bounded.
 async fn probe_digest(
     http: &reqwest::Client,
     asset_url: &url::Url,
     suffix: &str,
-) -> Option<String> {
+    asset_name: &str,
+) -> Result<Option<Digest>> {
     let mut candidate = asset_url.clone();
     candidate.set_path(&format!("{}{}", candidate.path(), suffix));
-    let resp = http.get(candidate).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let text = resp.text().await.ok()?;
-    let first = text.lines().next()?.trim_start();
-    let hex = first.split_whitespace().next()?;
-    let hex = hex.trim_start_matches('*');
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(format!("sha256:{}", hex.to_ascii_lowercase()))
-    } else {
-        None
-    }
+    let response = match http.get(candidate.clone()).send().await {
+        Ok(response) if response.status().is_success() => response,
+        _ => return Ok(None),
+    };
+    let text = net::read_text_bounded(response, MAX_CHECKSUM_BYTES)
+        .await
+        .with_context(|| format!("reading checksum sidecar {candidate}"))?;
+    let sidecar_name = candidate
+        .path_segments()
+        .and_then(|segments| segments.rev().next())
+        .unwrap_or_default()
+        .to_string();
+    resolve_checksum(&text, &sidecar_name, asset_name)
+        .with_context(|| format!("parsing checksum sidecar {candidate}"))
 }

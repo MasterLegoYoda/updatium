@@ -58,6 +58,10 @@ async fn stub_provider_round_trips_config() {
         "stdin config must reach the plugin"
     );
     assert_eq!(rels[0].assets[0].digest_hex(), Some(&"a".repeat(64)[..]));
+    assert_eq!(
+        rels[0].assets[0].digest_source,
+        Some(updatium::provider::DigestSource::ExternalPlugin)
+    );
 }
 
 #[tokio::test]
@@ -168,6 +172,75 @@ async fn unknown_id_lists_valid_ones() {
         msg.contains("external:nope") && msg.contains("external:stub"),
         "{msg}"
     );
+}
+
+#[tokio::test]
+async fn plugin_digests_are_normalized_and_malformed_values_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let g = home_with_providers(home.path());
+    let script = |name: &str, digest: &str| {
+        format!(
+            r#"#!/usr/bin/env bash
+case "$1" in
+  describe) echo '{{"protocol":1,"id":"{name}"}}' ;;
+  check) echo '{{"releases":[{{"version":"1","assets":[{{"name":"f.bin","url":"https://example.invalid/f","digest":"{digest}"}}]}}]}}' ;;
+  *) exit 9 ;;
+esac
+"#
+        )
+    };
+    write_stub(
+        &g.home.providers_d(),
+        "upper",
+        &script("upper", &format!("SHA256:{}", "AB".repeat(32))),
+    );
+    write_stub(
+        &g.home.providers_d(),
+        "weak",
+        &script("weak", &format!("sha1:{}", "a".repeat(40))),
+    );
+    write_stub(
+        &g.home.providers_d(),
+        "untagged",
+        &script("untagged", &"a".repeat(64)),
+    );
+    let reg = registry(&g);
+    let check = |name: &str| {
+        let prov = registry_lookup_ok(&reg, &format!("external:{name}"));
+        let src = updatium::config::AppSource {
+            allow_insecure_http: false,
+            proxy: None,
+            kind: SourceKind::External {
+                id: name.into(),
+                raw: serde_json::json!({}),
+            },
+        };
+        async move { prov.check(&src, &net::build_client().unwrap()).await }
+    };
+
+    let releases = check("upper").await.unwrap();
+    let expected = format!("sha256:{}", "ab".repeat(32));
+    assert_eq!(
+        releases[0].assets[0].digest.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        releases[0].assets[0].digest_source,
+        Some(updatium::provider::DigestSource::ExternalPlugin)
+    );
+
+    for (name, snippet) in [
+        ("weak", "unsupported or weak checksum algorithm"),
+        ("untagged", "no algorithm tag"),
+    ] {
+        let err = check(name).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!("external provider '{name}'")),
+            "{err}"
+        );
+        assert!(err.contains(snippet), "{err}");
+    }
 }
 
 fn registry_lookup_ok(
