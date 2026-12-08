@@ -1,14 +1,15 @@
 //! Verified GitHub release assets for `updatium self-update`.
 //!
 //! Release selection is intentionally narrow: latest non-draft (and optionally
-//! non-prerelease) GitHub release, one exact host/OS asset, a SHA-256 digest,
-//! and a root-level `updatium` member in a gzip tar archive. Anything else is
-//! rejected before activation.
+//! non-prerelease) GitHub release, one exact host/OS asset, a sha256 or sha512
+//! digest, and a root-level `updatium` member in a gzip tar archive. Anything
+//! else is rejected before activation.
 
-use super::{RevisionRelation, sha256_file, validate_executable_file};
+use super::{RevisionRelation, validate_executable_file};
 use crate::config::{GlobalConfig, SelfUpdateCfg};
+use crate::hash::{self, Digest, MAX_CHECKSUM_BYTES};
 use crate::net::{self, DownloadOpts};
-use crate::provider::{normalize_digest, parse_sums_line};
+use crate::provider::checksum_sibling_names;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::ffi::OsStr;
@@ -18,7 +19,6 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_PAGES: usize = 5;
-const MAX_SIDECAR_BYTES: usize = 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -39,7 +39,7 @@ pub(crate) struct Release {
     pub asset_name: String,
     pub asset_url: url::Url,
     pub asset_size: Option<u64>,
-    pub asset_sha256: String,
+    pub asset_digest: Digest,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -230,22 +230,18 @@ async fn select_asset(
         ),
         other => bail!("release asset uses unsupported scheme {other:?}"),
     }
-    let digest = match asset.digest.as_deref().and_then(normalize_digest) {
-        Some(digest) => digest,
-        None => {
-            let sidecar = format!("{asset_name}.sha256");
-            match sidecar_digest(ctx, &release.assets, &sidecar, asset_name).await? {
-                Some(digest) => format!("sha256:{digest}"),
-                None => bail!(
-                    "release {tag} asset {asset_name:?} has no GitHub digest and no usable {sidecar:?} sidecar; refusing an unverified binary"
-                ),
-            }
-        }
+    let digest = match &asset.digest {
+        Some(raw) => Digest::parse(raw).with_context(|| {
+            format!("release {tag} asset {asset_name:?} has an invalid digest {raw:?}")
+        })?,
+        None => match sidecar_digest(ctx, &release.assets, asset_name).await? {
+            Some(digest) => digest,
+            None => bail!(
+                "release {tag} asset {asset_name:?} has no GitHub digest and no usable checksum sidecar ({}); refusing an unverified binary",
+                checksum_sibling_names(asset_name).join(", ")
+            ),
+        },
     };
-    let sha256 = digest
-        .strip_prefix("sha256:")
-        .context("normalized digest lost its sha256 prefix")?
-        .to_owned();
     let revision = release_revision(tag, release.target_commitish.as_deref());
     let release_url = release
         .html_url
@@ -260,57 +256,51 @@ async fn select_asset(
         asset_name: asset_name.to_owned(),
         asset_url,
         asset_size,
-        asset_sha256: sha256,
+        asset_digest: digest,
     })
 }
 
 async fn sidecar_digest(
     ctx: &GithubContext,
     siblings: &[GhAsset],
-    sidecar_name: &str,
     asset_name: &str,
-) -> Result<Option<String>> {
-    let Some(sidecar) = siblings.iter().find(|asset| asset.name == sidecar_name) else {
-        return Ok(None);
-    };
-    let url = url::Url::parse(&sidecar.browser_download_url)
-        .with_context(|| format!("bad sidecar URL {:?}", sidecar.browser_download_url))?;
-    match url.scheme() {
-        "https" => {}
-        "http" if ctx.allow_insecure_http => {}
-        "http" => bail!("release sidecar uses plain http without allow_insecure_http"),
-        other => bail!("release sidecar uses unsupported scheme {other:?}"),
-    }
-    // Do not attach the GitHub token to a browser download URL: that URL may
-    // redirect to a storage host, and the digest sidecar is public metadata.
-    let mut response = ctx
-        .http
-        .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .context("fetching release digest sidecar")?;
-    let status = response.status();
-    if !status.is_success() {
-        bail!("fetching release digest sidecar failed: HTTP {status}");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("reading release digest sidecar")?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_SIDECAR_BYTES {
-            bail!("release digest sidecar exceeds {MAX_SIDECAR_BYTES} bytes");
+) -> Result<Option<Digest>> {
+    for wanted in checksum_sibling_names(asset_name) {
+        let Some(sidecar) = siblings
+            .iter()
+            .find(|asset| asset.name.eq_ignore_ascii_case(&wanted))
+        else {
+            continue;
+        };
+        let url = url::Url::parse(&sidecar.browser_download_url)
+            .with_context(|| format!("bad sidecar URL {:?}", sidecar.browser_download_url))?;
+        match url.scheme() {
+            "https" => {}
+            "http" if ctx.allow_insecure_http => {}
+            "http" => bail!("release sidecar uses plain http without allow_insecure_http"),
+            other => bail!("release sidecar uses unsupported scheme {other:?}"),
         }
-        bytes.extend_from_slice(&chunk);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    for line in text.lines() {
-        if let Some((hex, file)) = parse_sums_line(line)
-            && file == asset_name
+        // Do not attach the GitHub token to a browser download URL: that URL
+        // may redirect to a storage host, and the digest sidecar is public
+        // metadata.
+        let response = ctx
+            .http
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await
+            .context("fetching release digest sidecar")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("fetching release digest sidecar failed: HTTP {status}");
+        }
+        let text = net::read_text_bounded(response, MAX_CHECKSUM_BYTES)
+            .await
+            .context("reading release digest sidecar")?;
+        if let Some(digest) = hash::resolve_checksum(&text, &sidecar.name, asset_name)
+            .with_context(|| format!("parsing release checksum sidecar {:?}", sidecar.name))?
         {
-            return Ok(Some(hex));
+            return Ok(Some(digest));
         }
     }
     Ok(None)
@@ -432,27 +422,35 @@ pub(crate) async fn download_archive(
         timeout,
         allow_insecure_http: ctx.allow_insecure_http,
     };
-    let archive = net::download(&ctx.http, &release.asset_url, downloads_dir, &opts)
-        .await
-        .with_context(|| format!("downloading {}", release.asset_url))?;
-    let metadata = std::fs::metadata(&archive)
-        .with_context(|| format!("reading downloaded {}", archive.display()))?;
+    let outcome = net::download_hashed(
+        &ctx.http,
+        &release.asset_url,
+        downloads_dir,
+        &opts,
+        Some(release.asset_digest.algorithm),
+    )
+    .await
+    .with_context(|| format!("downloading {}", release.asset_url))?;
     if let Some(expected) = release.asset_size
-        && metadata.len() != expected
+        && outcome.size != expected
     {
         bail!(
             "downloaded asset size {} does not match release metadata {expected}",
-            metadata.len()
+            outcome.size
         );
     }
-    let actual = sha256_file(&archive)?;
-    if !actual.eq_ignore_ascii_case(&release.asset_sha256) {
+    let actual = outcome
+        .hex(release.asset_digest.algorithm)
+        .context("download did not produce the requested digest")?;
+    if actual != release.asset_digest.hex {
         bail!(
-            "release asset digest mismatch: expected sha256:{}, got sha256:{actual}",
-            release.asset_sha256
+            "release asset digest mismatch: expected {}, got {}:{}",
+            release.asset_digest,
+            release.asset_digest.algorithm.tag(),
+            actual
         );
     }
-    Ok(archive)
+    Ok(outcome.path)
 }
 
 pub(crate) fn extract_updatium(archive: &Path, destination: &Path) -> Result<()> {

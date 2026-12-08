@@ -1262,6 +1262,7 @@ mod tests {
                         .unwrap(),
                     size: None,
                     digest: None,
+                    digest_source: None,
                 })
                 .collect(),
         };
@@ -1322,6 +1323,7 @@ mod tests {
                         .unwrap(),
                     size: None,
                     digest: None,
+                    digest_source: None,
                 })
                 .collect(),
         };

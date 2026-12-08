@@ -1,7 +1,9 @@
 //! provider = "github-releases": GitHub (or GHES) release assets.
 
-use super::{Asset, Provider, Release, normalize_digest, parse_sums_line};
+use super::{Asset, DigestSource, Provider, Release, checksum_sibling_names};
 use crate::config::{AppSource, SourceKind};
+use crate::hash::{Digest, MAX_CHECKSUM_BYTES, resolve_checksum};
+use crate::net;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -38,7 +40,7 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     size: Option<u64>,
-    /// Newer GitHub API field: "sha256:<hex>".
+    /// Newer GitHub API field: "<algorithm>:<hex>" (sha256 or sha512).
     #[serde(default)]
     digest: Option<String>,
 }
@@ -167,16 +169,36 @@ impl Provider for GithubReleases {
                     }
                     let url = url::Url::parse(&a.browser_download_url)
                         .with_context(|| format!("bad asset URL {:?}", a.browser_download_url))?;
-                    // Digest: inline field first, then sibling sums file.
-                    let mut digest = a.digest.as_deref().and_then(normalize_digest);
-                    if digest.is_none() {
-                        digest = resolve_sums_digest(http, &r.assets, &a.name, app).await;
-                    }
+                    // Digest: inline field first, then a checksum sibling.
+                    let (digest, digest_source) = match &a.digest {
+                        Some(raw) => (
+                            Some(
+                                Digest::parse(raw)
+                                    .with_context(|| {
+                                        format!(
+                                            "release asset {:?} has an invalid digest {raw:?}",
+                                            a.name
+                                        )
+                                    })?
+                                    .to_string(),
+                            ),
+                            Some(DigestSource::ProviderApi),
+                        ),
+                        None => match resolve_sums_digest(http, &r.assets, &a.name)
+                            .await
+                            .with_context(|| {
+                                format!("looking up a checksum for release asset {:?}", a.name)
+                            })? {
+                            Some(digest) => (Some(digest.to_string()), Some(DigestSource::Sidecar)),
+                            None => (None, None),
+                        },
+                    };
                     assets.push(Asset {
                         name: a.name.clone(),
                         url,
                         size: a.size,
                         digest,
+                        digest_source,
                     });
                 }
                 out.push(Release {
@@ -199,34 +221,36 @@ impl Provider for GithubReleases {
     }
 }
 
-/// Look for `<asset>.sha256` or a SHA256SUMS sibling among the release's other
-/// assets and fetch it to extract this asset's digest. Network errors and 404s
-/// degrade to None.
+/// Look for a checksum sibling among the release's other assets and extract
+/// this asset's digest. Names are matched case-insensitively and reads are
+/// bounded. Network errors and non-success responses degrade to "no digest";
+/// malformed checksum content is an error.
 async fn resolve_sums_digest(
     http: &reqwest::Client,
     siblings: &[GhAsset],
     asset_name: &str,
-    _app: &AppSource,
-) -> Option<String> {
-    let wanted = [format!("{asset_name}.sha256"), "SHA256SUMS".to_string()];
-    for w in wanted {
-        if let Some(sib) = siblings.iter().find(|a| a.name == w) {
-            match http.get(&sib.browser_download_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let text = resp.text().await.ok()?;
-                    for line in text.lines() {
-                        if let Some((hex, file)) = parse_sums_line(line) {
-                            if file == asset_name {
-                                return Some(format!("sha256:{hex}"));
-                            }
-                        }
-                    }
-                }
-                _ => continue,
-            }
+) -> Result<Option<Digest>> {
+    for wanted in checksum_sibling_names(asset_name) {
+        let Some(sibling) = siblings
+            .iter()
+            .find(|asset| asset.name.eq_ignore_ascii_case(&wanted))
+        else {
+            continue;
+        };
+        let response = match http.get(&sibling.browser_download_url).send().await {
+            Ok(response) if response.status().is_success() => response,
+            _ => continue,
+        };
+        let text = net::read_text_bounded(response, MAX_CHECKSUM_BYTES)
+            .await
+            .with_context(|| format!("reading checksum sidecar {:?}", sibling.name))?;
+        if let Some(digest) = resolve_checksum(&text, &sibling.name, asset_name)
+            .with_context(|| format!("parsing checksum sidecar {:?}", sibling.name))?
+        {
+            return Ok(Some(digest));
         }
     }
-    None
+    Ok(None)
 }
 
 fn truncate(s: &str, n: usize) -> &str {

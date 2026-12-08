@@ -34,23 +34,46 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
+/// Where a normalized digest came from, recorded with verification history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestSource {
+    ProviderApi,
+    Sidecar,
+    ExternalPlugin,
+}
+
+impl DigestSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderApi => "provider_api",
+            Self::Sidecar => "sidecar",
+            Self::ExternalPlugin => "external_plugin",
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Asset {
     pub name: String,
     pub url: url::Url,
     #[serde(default)]
     pub size: Option<u64>,
-    /// "sha256:<64 lowercase hex>" when known.
+    /// `"<algorithm>:<lowercase hex>"` for sha256 or sha512 when known.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Provider metadata that supplied `digest`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest_source: Option<DigestSource>,
 }
 
 impl Asset {
+    /// Lowercase hex part of a normalized digest, regardless of algorithm.
     pub fn digest_hex(&self) -> Option<&str> {
-        match &self.digest {
-            Some(d) => d.strip_prefix("sha256:"),
-            None => None,
-        }
+        self.digest
+            .as_deref()
+            .and_then(|digest| digest.split_once(':'))
+            .map(|(_, hex)| hex)
     }
 }
 
@@ -245,8 +268,24 @@ impl ExternalProvider {
         let stdout = self
             .invoke("check", Some(&raw.to_string()), app.proxy.as_deref())
             .await?;
-        let parsed: PluginCheckOut = serde_json::from_str(stdout.trim())
+        let mut parsed: PluginCheckOut = serde_json::from_str(stdout.trim())
             .with_context(|| format!("external provider {}: bad check JSON", self.basename))?;
+        for release in &mut parsed.releases {
+            for asset in &mut release.assets {
+                if let Some(raw) = asset.digest.take() {
+                    let digest = crate::hash::Digest::parse(&raw).with_context(|| {
+                        format!(
+                            "external provider '{}' asset {:?} has an invalid digest",
+                            self.basename, asset.name
+                        )
+                    })?;
+                    asset.digest = Some(digest.to_string());
+                    asset.digest_source = Some(DigestSource::ExternalPlugin);
+                } else {
+                    asset.digest_source = None;
+                }
+            }
+        }
         Ok(parsed.releases)
     }
 }
@@ -337,26 +376,28 @@ pub(crate) fn is_executable_file(p: &std::path::Path) -> bool {
 // Shared helpers used by multiple providers
 // ---------------------------------------------------------------------------
 
-/// Validate and normalize a digest string ("sha256:<hex>", hex lowercased).
-pub fn normalize_digest(raw: &str) -> Option<String> {
-    let hex = raw.strip_prefix("sha256:")?;
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(format!("sha256:{}", hex.to_ascii_lowercase()))
-    } else {
-        None
+/// Checksum sibling filenames to probe for a release asset, most specific
+/// first. Callers match these case-insensitively against their asset list.
+pub fn checksum_sibling_names(asset_name: &str) -> Vec<String> {
+    let mut names = vec![
+        format!("{asset_name}.sha256"),
+        format!("{asset_name}.sha512"),
+        format!("{asset_name}.sha256sum"),
+        format!("{asset_name}.sha512sum"),
+    ];
+    for generic in [
+        "SHA256SUMS",
+        "SHA256SUMS.txt",
+        "SHA512SUMS",
+        "SHA512SUMS.txt",
+        "checksums",
+        "checksums.txt",
+        "checksums.sha256",
+        "checksums.sha512",
+    ] {
+        names.push(generic.to_string());
     }
-}
-
-/// Parse `<hex>[ *]<filename>` lines as found in .sha256 / SHA256SUMS files.
-pub fn parse_sums_line(line: &str) -> Option<(String, String)> {
-    let mut it = line.trim_start().splitn(2, char::is_whitespace);
-    let hex = it.next()?;
-    let file = it.next()?.trim_start().trim_start_matches('*').trim();
-    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && !file.is_empty() {
-        Some((hex.to_ascii_lowercase(), file.to_string()))
-    } else {
-        None
-    }
+    names
 }
 
 #[cfg(test)]
@@ -364,27 +405,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn digest_normalization() {
-        let up = format!("sha256:{}", "AB".repeat(32));
-        assert_eq!(
-            normalize_digest(&up),
-            Some(format!("sha256:{}", "ab".repeat(32)))
+    fn checksum_sibling_candidates_are_ordered_and_cover_common_names() {
+        let names = checksum_sibling_names("app-1.0.0.AppImage");
+        assert_eq!(names[0], "app-1.0.0.AppImage.sha256");
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "app-1.0.0.AppImage.sha512sum")
         );
-        assert_eq!(normalize_digest("md5:abcd"), None);
-        assert_eq!(normalize_digest("sha256:xyz"), None);
+        assert!(names.iter().any(|name| name == "SHA256SUMS.txt"));
+        assert!(names.iter().any(|name| name == "checksums.txt"));
     }
 
     #[test]
-    fn sums_lines() {
+    fn asset_digest_hex_ignores_the_algorithm_tag() {
+        let asset = |digest: &str| Asset {
+            name: "app".into(),
+            url: url::Url::parse("https://example.invalid/app").unwrap(),
+            size: None,
+            digest: Some(digest.into()),
+            digest_source: None,
+        };
         let hex = "a".repeat(64);
         assert_eq!(
-            parse_sums_line(&format!("{hex}  app.AppImage")),
-            Some((hex.clone(), "app.AppImage".into()))
+            asset(&format!("sha256:{hex}")).digest_hex(),
+            Some(hex.as_str())
         );
-        assert_eq!(
-            parse_sums_line(&format!("{hex} *app.AppImage")),
-            Some((hex.clone(), "app.AppImage".into()))
-        );
-        assert_eq!(parse_sums_line("nothex file"), None);
+        assert_eq!(asset("malformed").digest_hex(), None);
+        assert_eq!(asset("unused").digest_hex(), None);
     }
 }

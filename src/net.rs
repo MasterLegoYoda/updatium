@@ -1,8 +1,9 @@
 //! Shared HTTP client and streaming downloader with size caps.
 
+use crate::hash::DigestAlgorithm;
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -42,6 +43,93 @@ pub struct DownloadOpts {
     pub timeout: Duration,
     /// allow plain http:// URLs (app-level opt-in)
     pub allow_insecure_http: bool,
+}
+
+/// A completed download whose bytes were hashed as they were written.
+#[derive(Debug, Clone)]
+pub struct DownloadOutcome {
+    pub path: PathBuf,
+    pub size: u64,
+    /// SHA-256 of the complete file (used by `download_done` and cleanup).
+    pub sha256: String,
+    /// SHA-512, present only when requested for verification.
+    pub sha512: Option<String>,
+}
+
+impl DownloadOutcome {
+    pub fn hex(&self, algorithm: DigestAlgorithm) -> Option<&str> {
+        match algorithm {
+            DigestAlgorithm::Sha256 => Some(&self.sha256),
+            DigestAlgorithm::Sha512 => self.sha512.as_deref(),
+        }
+    }
+}
+
+struct DownloadHashers {
+    sha256: Sha256,
+    sha512: Option<Sha512>,
+}
+
+impl DownloadHashers {
+    fn new(verification: Option<DigestAlgorithm>) -> Self {
+        Self {
+            sha256: Sha256::new(),
+            sha512: (verification == Some(DigestAlgorithm::Sha512)).then(Sha512::new),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.sha256.update(bytes);
+        if let Some(sha512) = &mut self.sha512 {
+            sha512.update(bytes);
+        }
+    }
+
+    fn finish(self) -> (String, Option<String>) {
+        (
+            hex::encode(self.sha256.finalize()),
+            self.sha512.map(|sha512| hex::encode(sha512.finalize())),
+        )
+    }
+}
+
+/// Hash the prefix retained from an interrupted transfer before appending to it.
+fn seed_resumed(hashers: &mut DownloadHashers, path: &Path, length: u64) -> Result<()> {
+    use std::io::Read as _;
+
+    if length == 0 {
+        return Ok(());
+    }
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut remaining = length;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let take = remaining.min(buffer.len() as u64) as usize;
+        let n = file
+            .read(&mut buffer[..take])
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            bail!(
+                "partial download {} ended after {} of {length} recorded bytes",
+                path.display(),
+                length - remaining
+            );
+        }
+        hashers.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+fn ensure_scheme(url: &url::Url, opts: &DownloadOpts) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if opts.allow_insecure_http => Ok(()),
+        other => bail!(
+            "refusing non-HTTPS URL ({other}:) — set allow_insecure_http = true on the app to permit http"
+        ),
+    }
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -146,20 +234,63 @@ pub async fn download_with_progress(
     opts: &DownloadOpts,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
 ) -> Result<PathBuf> {
-    match url.scheme() {
-        "https" => {}
-        "http" if opts.allow_insecure_http => {}
-        other => bail!(
-            "refusing non-HTTPS URL ({other}:) — set allow_insecure_http = true on the app to permit http"
-        ),
-    }
+    download_hashed_with_progress(http, url, downloads_dir, opts, None, progress)
+        .await
+        .map(|outcome| outcome.path)
+}
 
+/// Download an asset while hashing the bytes as they are written.
+///
+/// The full file is hashed in the same pass that writes it; a resumed transfer
+/// hashes the retained prefix from disk before appending. `verification`
+/// requests SHA-512 in addition to the always-computed SHA-256.
+pub async fn download_hashed(
+    http: &reqwest::Client,
+    url: &url::Url,
+    downloads_dir: &Path,
+    opts: &DownloadOpts,
+    verification: Option<DigestAlgorithm>,
+) -> Result<DownloadOutcome> {
+    download_hashed_with_progress(http, url, downloads_dir, opts, verification, &|_, _| {}).await
+}
+
+/// [`download_hashed`] with progress reporting.
+pub async fn download_hashed_with_progress(
+    http: &reqwest::Client,
+    url: &url::Url,
+    downloads_dir: &Path,
+    opts: &DownloadOpts,
+    verification: Option<DigestAlgorithm>,
+    progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+) -> Result<DownloadOutcome> {
+    ensure_scheme(url, opts)?;
     tokio::time::timeout(
         opts.timeout,
-        download_inner(http, url, downloads_dir, opts.max_bytes, progress),
+        download_inner(
+            http,
+            url,
+            downloads_dir,
+            opts.max_bytes,
+            verification,
+            progress,
+        ),
     )
     .await
     .map_err(|_| anyhow::anyhow!("download timed out after {:?}", opts.timeout))?
+}
+
+/// Read a response body into text, failing once `limit` bytes is exceeded.
+/// Used for checksum sidecars so a hostile or broken endpoint cannot consume
+/// unbounded memory.
+pub async fn read_text_bounded(mut response: reqwest::Response, limit: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("reading response body")? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!("response body exceeds {limit} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn download_inner(
@@ -167,8 +298,9 @@ async fn download_inner(
     url: &url::Url,
     downloads_dir: &Path,
     max_bytes: u64,
+    verification: Option<DigestAlgorithm>,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
-) -> Result<PathBuf> {
+) -> Result<DownloadOutcome> {
     tokio::fs::create_dir_all(downloads_dir)
         .await
         .with_context(|| format!("creating {}", downloads_dir.display()))?;
@@ -259,6 +391,10 @@ async fn download_inner(
     // Synchronous file operations cannot continue in the background after a
     // timed-out future releases the directory lock.
     use std::io::Write;
+    let mut hashers = DownloadHashers::new(verification);
+    if offset > 0 {
+        seed_resumed(&mut hashers, &tmp_path, offset)?;
+    }
     let mut file = if offset > 0 {
         std::fs::OpenOptions::new().append(true).open(&tmp_path)
     } else {
@@ -288,6 +424,7 @@ async fn download_inner(
         }
         file.write_all(&chunk)
             .with_context(|| format!("writing {}", tmp_path.display()))?;
+        hashers.update(&chunk);
         total = next;
         if last_report
             .is_none_or(|last: std::time::Instant| last.elapsed() >= Duration::from_millis(100))
@@ -302,6 +439,7 @@ async fn download_inner(
     }
     progress(total, total_length);
     drop(file);
+    let (sha256, sha512) = hashers.finish();
 
     let final_name = url
         .path_segments()
@@ -312,7 +450,12 @@ async fn download_inner(
     std::fs::rename(&tmp_path, &dest)
         .with_context(|| format!("renaming into {}", dest.display()))?;
     cleanup.retain = false;
-    Ok(dest)
+    Ok(DownloadOutcome {
+        path: dest,
+        size: total,
+        sha256,
+        sha512,
+    })
 }
 
 #[cfg(test)]

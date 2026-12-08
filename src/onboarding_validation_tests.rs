@@ -34,6 +34,7 @@ fn release(version: &str, names: &[&str]) -> Release {
                 url: url::Url::parse(&format!("https://example.com/{name}")).unwrap(),
                 size: None,
                 digest: None,
+                digest_source: None,
             })
             .collect(),
     }

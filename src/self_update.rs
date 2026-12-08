@@ -290,7 +290,7 @@ pub async fn run(home_override: Option<&Path>, options: &Options) -> Result<Repo
                 Some(release.tag.clone()),
                 release.release_url.clone(),
                 Some(release.asset_name.clone()),
-                Some(release.asset_sha256.clone()),
+                Some(release.asset_digest.hex.clone()),
                 status,
             )
         }
@@ -655,7 +655,7 @@ async fn apply(
             .await?;
             report.actions.push(format!(
                 "downloaded and verified {} ({})",
-                plan.release.asset_name, plan.release.asset_sha256
+                plan.release.asset_name, plan.release.asset_digest
             ));
             let candidate = stage.path().join("updatium");
             binary::extract_updatium(&archive, &candidate)?;

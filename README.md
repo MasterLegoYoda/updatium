@@ -117,10 +117,11 @@ archive, candidate, or activation validation.
 
 Release mode selects the newest non-draft release (skipping prereleases unless
 `include_prereleases = true`), requires one exact asset for Linux on the host
-architecture (`x86_64` or `aarch64`), and requires a SHA-256 digest from the
-GitHub API or an adjacent `<asset>.sha256` sidecar. It downloads the archive,
-verifies the digest (and the asset size when the API provides it), and extracts
-only a root-level regular `updatium` member. A missing
+architecture (`x86_64` or `aarch64`), and requires a sha256 or sha512 digest
+from the GitHub API or a checksum sibling such as `<asset>.sha256`,
+`<asset>.sha256sum`, `SHA256SUMS.txt`, or `checksums.txt`. It downloads the
+archive, verifies the digest (and the asset size when the API provides it), and
+extracts only a root-level regular `updatium` member. A missing
 release, asset, digest, or API context makes `--source binary` fail without
 touching the executable; `auto` warns and falls back to a source build. A
 downloaded asset that fails candidate validation fails without replacing the
@@ -680,6 +681,80 @@ GitHub-only, filename-only override and cannot be combined with
 Run `updatium validate <id>` after editing a selector to preview the chosen
 release, asset, and destination without installing.
 
+### Checksums, sizes, and verification
+
+Updatium accepts only SHA-256 and SHA-512. Provider API and external-plugin
+`digest` values must be tagged `sha256:<hex>` or `sha512:<hex>`; tags and hex
+are case-insensitive and normalized to lowercase. MD5, SHA-1, SHA-384, untagged
+API/plugin values, wrong lengths, and non-hex values are rejected with a
+provider- or checksum-specific error, never treated as an absent digest.
+
+Checksum sources differ by provider:
+
+- `github-releases` uses the API asset `digest` when present. Otherwise it
+  tries checksum assets in the same release in this order:
+  `<asset>.sha256`, `<asset>.sha512`, `<asset>.sha256sum`,
+  `<asset>.sha512sum`, `SHA256SUMS`, `SHA256SUMS.txt`, `SHA512SUMS`,
+  `SHA512SUMS.txt`, `checksums`, `checksums.txt`, `checksums.sha256`, and
+  `checksums.sha512`. Names are matched case-insensitively. A candidate
+  without an entry for the asset is skipped; malformed candidate content
+  fails the check.
+- `html-links` fetches only `<asset-url><digest_suffix>` when configured; it
+  does not discover sibling names. A missing or non-success sidecar response
+  means no digest; body-read errors and malformed content fail the check.
+- External providers supply a tagged `digest` in their `check` JSON.
+- Self-update binary mode uses the GitHub API digest or the same
+  release-sibling names listed above, and requires a digest before activation.
+
+Checksum-file bodies are read with a 1 MiB cap. Accepted formats are GNU
+`<hex>  <name>` and `<hex> *<name>`, BSD `SHA256 (<name>) = <hex>` (or
+`SHA512`), and a bare digest in a filename-qualified sidecar. A bare digest is
+attributable only when the sidecar filename names the asset
+(`App.AppImage.sha256`, `.sha256sum`, `.sha512`, or `.sha512sum`). CRLF, UTF-8
+BOM, `./`, directory prefixes, comments, and signature-armor headers are
+tolerated; names are matched case-insensitively. Untagged hex is classified by
+length (64 = SHA-256, 128 = SHA-512) or by a sidecar filename that implies an
+algorithm. A full asset-name match beats a basename match; among entries for
+the selected match, SHA-512 wins when both algorithms are present.
+Conflicting duplicate digests, ambiguous basenames with different digests,
+unknown or weak algorithms, and bare digests in generic checksum files fail
+closed. Signatures and SBOMs are excluded from executable selection and are
+not checksum sources.
+
+`digest_policy` governs missing digests, not a digest that is present:
+`required` stops when no digest is available, `prefer` (default) records a
+warning and continues, and `off` suppresses that warning. Any digest that is
+present is still verified.
+
+When a provider declares `size` (GitHub API assets, external-plugin assets,
+and self-update release metadata), the downloaded byte count must equal it
+before digest comparison. For app and external-provider updates, a mismatch is
+recorded as `verify_failed` with `kind: "size_mismatch"`; self-update reports
+it as a download failure. Either path stops before installation or activation.
+`html-links` does not declare asset sizes, so it relies on the HTTP transfer
+length, the global `max_download_mb` cap, and the digest.
+
+A checksum hosted beside the artifact, or supplied by the same provider
+account, is not independent authentication. It detects corruption, truncation,
+and replacement when the expected value is trustworthy, but a compromised
+origin or account can replace both the artifact and its checksum. Signatures
+are not verified. Use HTTPS and trusted provider configuration;
+`allow_insecure_http` is only for trusted local endpoints.
+
+For app updates, download verification happens before installation: the
+streamed download is hashed and checked against the provider digest/size,
+copy-only AppImage publication is re-hashed before ownership is recorded, and
+digest success/failure is stored as `verify_ok`/`verify_failed` (a copy
+mismatch uses `kind: "published_mismatch"`). `updatium verify <id>` is
+different: it is a local, non-mutating re-hash of ownership-manifest entries
+against the fingerprints recorded at install time. It does not contact
+providers, compare against a published checksum, attest publisher
+authenticity, re-download, repair, or delete. It reports
+unchanged/modified/missing/foreign paths, exits `0` or `2` for clean or drifted
+state as described below, and exits `1` for setup/IO errors.
+`cleanup --downloads` also checks recorded hashes, but only to decide which
+cached downloads are safe to remove.
+
 ### Provider fields
 
 **`github-releases`** — `repo` (owner/name, required), `tag_regex`,
@@ -689,15 +764,17 @@ matches the tag, not the display name. Drafts always skipped. Asset selection
 uses the app-level `asset_selector` (recommended) or GitHub's `asset_regex`;
 they cannot be combined. A GitHub release with neither key must expose exactly
 one asset.
-Digests come from the asset `digest` field or a sibling
-`<asset>.sha256` / `SHA256SUMS` asset.
+Checksum sources, accepted formats, and trust limits are described in
+“Checksums, sizes, and verification” above.
 
 **`html-links`** — `url`, `link_regex` (named group `href`),
 `version_capture` (named group `version`), optional `base_url`,
 `digest_suffix`. Every matching link becomes an asset for its captured version.
-The app-level `asset_selector` chooses one; without it, the historical
-lexicographically-largest URL per version is used. A missing sidecar is “no
-digest”, never an error.
+`digest_suffix` probes exactly `<asset-url><suffix>` for one checksum; it does
+not enable sibling discovery. The app-level `asset_selector` chooses one;
+without it, the historical lexicographically-largest URL per version is used.
+See “Checksums, sizes, and verification” above for read limits and failure
+behavior.
 
 **`command`** — `check_cmd` (argv; newline-separated versions on stdout),
 optional `apply_cmd` (`{version}` substituted; omit = track-only).
@@ -837,6 +914,7 @@ updatium untrack myapp                  # preview removing only its configuratio
 updatium untrack myapp --yes            # retain installation and state
 updatium uninstall myapp                # preview owned files and integration
 updatium uninstall myapp --yes          # keep configuration and history
+updatium verify myapp                   # re-hash recorded files; mutate nothing
 updatium cleanup myapp --downloads --staging
 updatium cleanup myapp --retained --yes # explicitly delete rollback snapshots
 ```
@@ -860,6 +938,15 @@ build/apply side effects, retained snapshots, caches, configuration, and
 history are not removed. Desktop entries created manually through Updatium are
 also recorded; existing unverified or modified entries are not overwritten or
 removed by its desktop command.
+
+`verify` is the installed-file check: it re-hashes every path in the ownership
+manifest against the fingerprint recorded at install time and reports it as
+`unchanged`, `modified`, `missing`, or `foreign` (present under the managed
+install target but not recorded). It does not contact providers, re-download,
+compare against a published checksum, repair, rewrite, or delete anything.
+Exit `0` means every recorded path matched and no foreign paths were found;
+exit `2` means drift, foreign files, or no manifest; exit `1` is a setup/IO
+error. `--json` emits per-path statuses and counts.
 
 `cleanup` requires at least one category. `--downloads` selects completed
 downloads whose recorded SHA-256 still matches; legacy, changed, partial, and
@@ -886,6 +973,7 @@ updatium build-info [--json]
 updatium unpin <id>
 updatium untrack <id> [--yes]
 updatium uninstall <id> [--yes]
+updatium verify <id>
 updatium cleanup <id> [--downloads] [--staging] [--retained] [--yes]
 updatium rollback <id> (--list | [--version <version>] --yes)
 updatium approve <id> [--show-diff] [--yes]
@@ -939,9 +1027,18 @@ Updatium process is using them before removing them.
   never a shell.
 * **HTTPS enforced** — every fetched URL must be https unless an app explicitly
   sets `allow_insecure_http = true`.
-* **Digest verification** — sha256 digests are checked in bounded memory by
-  streaming the downloaded file before installation; mismatch hard-stops with a
-  `verify_failed` event.
+* **Digest verification** — sha256 and sha512 digests are checked in bounded
+  memory by streaming the downloaded file before installation; mismatch
+  hard-stops with a `verify_failed` event. A provider-declared asset size is
+  checked first and reported as a distinct size mismatch. Successful checks
+  record `verify_ok` with the algorithm, expected and actual digest, size, and
+  digest source (provider API, sidecar, or external plugin). Copy-only AppImage
+  publication is re-hashed after installation and must match the verified
+  download before ownership or installed state is recorded; a mismatch records
+  `verify_failed` with `kind: "published_mismatch"` and leaves the install
+  unrecorded. A same-origin or same-account checksum is integrity metadata, not
+  independent authentication: a compromised origin can replace both the
+  artifact and its sidecar.
 * **Build-script gate** — source builds hash `tracked_files`; any change stops
   the pipeline until a human approves (diffable snapshot kept).
 * **Archive safety** — zip/tar members are rejected on absolute paths, `..`
@@ -955,9 +1052,10 @@ Updatium process is using them before removing them.
   our own symlinks pointing into this app's install tree; foreign files are
   never overwritten (reported as conflicts).
 * **Self-update trust** — release mode trusts the configured GitHub API for
-  release metadata and requires a SHA-256 digest, a matching asset size when
-  provided, and a root-level regular `updatium` archive member; it also validates the candidate
-  executable and compares source revisions before activation. Source mode
+  release metadata and requires a sha256 or sha512 digest, a matching asset size
+  when provided, and a root-level regular `updatium` archive member; it also
+  validates the candidate executable and compares source revisions before
+  activation. Source mode
   executes build scripts, build dependencies, and compiler code from the
   selected revision. Use only trusted HTTPS/SSH sources, API endpoints, and
   revisions, and review the resolved commit in the preview. Activation
@@ -977,6 +1075,8 @@ inside `<config>/providers.d/`, becomes available as
 2. `check` — receives the app's remaining config as JSON on **stdin**, replies
    with `{"releases":[...]}` where each release matches
    `{version, published_at, assets:[{name,url,size,digest}]}` (snake_case).
+   `digest` must be tagged `sha256:<hex>` or `sha512:<hex>`; hex is normalized
+   to lowercase, and malformed, weak, or unsupported values fail the check.
 
 Nonzero exit fails the app's check with the stderr tail; timeout is 60 s.
 See `examples/provider-example.sh` for a working bash+python implementation.
@@ -1131,8 +1231,8 @@ A working end-to-end version of both halves lives in
   `install` calls get `timeout_secs` (default 600 s). Long builds belong in
   source-build apps, not installer plugins.
 * Every install attempt lands in `updatium history <id>` (`install_ok`,
-  `verify_failed`, …), so a failed plugin run leaves a trace even when its own
-  output is unhelpful.
+  `verify_ok`, `verify_failed`, …), so a failed plugin run leaves a trace even
+  when its own output is unhelpful.
 
 ## Development
 

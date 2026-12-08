@@ -154,6 +154,11 @@ pub enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Re-hash recorded installation files locally without modifying anything
+    Verify {
+        /// App identifier
+        id: String,
+    },
     /// Inspect or clean selected per-app cached and retained artifacts
     Cleanup {
         id: String,
@@ -819,6 +824,39 @@ fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
     }
 }
 
+fn print_verify_report(report: &crate::engine::VerifyReport) {
+    println!("Verification for {}:", report.app);
+    if !report.manifest {
+        println!("  no ownership manifest recorded; integrity cannot be established");
+    }
+    if let Some(target) = &report.install_target {
+        println!("  install target: {}", target.display());
+    }
+    for file in &report.files {
+        let status = match file.status {
+            crate::engine::VerifiedFileStatus::Unchanged => "unchanged",
+            crate::engine::VerifiedFileStatus::Modified => "modified",
+            crate::engine::VerifiedFileStatus::Missing => "missing",
+            crate::engine::VerifiedFileStatus::Foreign => "foreign",
+        };
+        println!("  {status}: {}", file.path.display());
+        if let Some(diagnostic) = &file.diagnostic {
+            println!("    note: {diagnostic}");
+        }
+    }
+    if report.files.is_empty() {
+        println!("  no recorded files");
+    }
+    println!(
+        "counts: unchanged {}, modified {}, missing {}, foreign {}",
+        report.counts.unchanged,
+        report.counts.modified,
+        report.counts.missing,
+        report.counts.foreign
+    );
+    println!("status: {}", if report.ok { "ok" } else { "failed" });
+}
+
 fn print_self_update_report(report: &crate::self_update::Report) {
     println!("mode:              {}", report.mode.label());
     println!("source:            {}", report.source);
@@ -951,6 +989,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 print_removal_preview(result, "Applied");
             }
             Ok(0)
+        }
+        Cmd::Verify { id } => {
+            let engine = Engine::new(cli.home.as_deref())?;
+            let report = engine.verify_installed(id)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_verify_report(&report);
+            }
+            Ok(if report.ok { 0 } else { 2 })
         }
         Cmd::Cleanup {
             id,
