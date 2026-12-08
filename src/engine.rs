@@ -12,6 +12,10 @@ use crate::hash;
 use crate::installer::{self, InstallOutcome};
 use crate::net::{self, DownloadOpts};
 use crate::provider::{self, Release};
+use crate::removal::{
+    AptIdentity, DebIdentity, ExternalIdentity, FlatpakIdentity, RecordedCheckout, RecordedTarget,
+    RemovalRecord, StoredRemovalHook,
+};
 use crate::store::Store;
 use crate::version::cmp_version;
 use anyhow::{Context as _, Result, bail};
@@ -23,13 +27,153 @@ use std::sync::Arc;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalScope {
+    /// Individually proven managed files, binary links, and desktop entries.
+    Managed,
+    /// A configured provider/installer removal hook (never inferred).
+    Provider,
+    /// Configuration, database rows, caches, retained snapshots, and history.
+    Forget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemovalSelection {
+    pub managed: bool,
+    pub provider: bool,
+    pub forget: bool,
+}
+
+impl RemovalSelection {
+    /// Select exactly the requested scopes. An empty selection keeps the
+    /// historical `uninstall` default: managed files and integration only.
+    pub fn new(managed: bool, provider: bool, forget: bool) -> Self {
+        if managed || provider || forget {
+            Self {
+                managed,
+                provider,
+                forget,
+            }
+        } else {
+            Self {
+                managed: true,
+                provider: false,
+                forget: false,
+            }
+        }
+    }
+
+    pub const fn managed_only() -> Self {
+        Self {
+            managed: true,
+            provider: false,
+            forget: false,
+        }
+    }
+
+    pub fn enabled(&self, scope: RemovalScope) -> bool {
+        match scope {
+            RemovalScope::Managed => self.managed,
+            RemovalScope::Provider => self.provider,
+            RemovalScope::Forget => self.forget,
+        }
+    }
+
+    pub fn scopes(&self) -> Vec<RemovalScope> {
+        [
+            RemovalScope::Managed,
+            RemovalScope::Provider,
+            RemovalScope::Forget,
+        ]
+        .into_iter()
+        .filter(|scope| self.enabled(*scope))
+        .collect()
+    }
+
+    pub fn from_scopes(scopes: &[RemovalScope]) -> Self {
+        Self {
+            managed: scopes.contains(&RemovalScope::Managed),
+            provider: scopes.contains(&RemovalScope::Provider),
+            forget: scopes.contains(&RemovalScope::Forget),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ForgetPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<PathBuf>,
+    /// App-keyed download cache directory, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retained_snapshots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub staging: Vec<PathBuf>,
+    /// Managed source-build checkout. A configured `source_dir` is preserved
+    /// and never appears here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_checkout: Option<PathBuf>,
+    pub database_rows: bool,
+    pub history_events: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RemovalPreview {
     pub app_id: String,
     pub operation: String,
+    pub scopes: Vec<RemovalScope>,
     pub removable: Vec<String>,
     pub preserved: Vec<String>,
     pub limitations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_removal: Option<crate::installer::RemovalHook>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forget: Option<ForgetPreview>,
+    /// Populated after application only; never part of the confirmed scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+}
+
+struct RemovalPlan {
+    preview: RemovalPreview,
+    /// Managed state may be cleared if, after removal, every recorded
+    /// installation path is gone and no preserved evidence obstructs cleanup.
+    managed_clearable: bool,
+    provider: Option<ProviderRemovalPlan>,
+}
+
+/// The confirmed provider action plus the context needed to execute an
+/// external installer plugin. Values may come from the current configuration
+/// or the persisted removal record.
+struct ProviderRemovalPlan {
+    hook: crate::installer::RemovalHook,
+    extra: serde_json::Value,
+    installed: Vec<PathBuf>,
+    target: Option<PathBuf>,
+    version: Option<String>,
+    proxy: Option<String>,
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    })
+}
+
+/// Remove an app-keyed cache entry without following a symlink to its target.
+fn remove_cache_entry(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
+        Ok(meta) if meta.file_type().is_dir() => {
+            std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+        }
+        Ok(_) => std::fs::remove_file(path).with_context(|| format!("removing {}", path.display())),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -843,13 +987,17 @@ impl Engine {
         self.store.begin_update(id, version)?;
         crate::retention::rollback(&self.home, id, version)
             .context("rollback failed; inspect installation and history before retrying")?;
-        let current = self.home.install_current(id);
-        let current = if current.is_absolute() {
-            current
-        } else {
-            std::env::current_dir()?.join(current)
-        };
-        self.store.record_install(id, version, Some((&current, true)))
+        let current = absolute_path(&self.home.install_current(id))?;
+        let record = self.build_removal_record(
+            &app,
+            Some(version),
+            Some(&(current.clone(), true)),
+            None,
+            &[],
+        )?;
+        let record = serde_json::to_string(&record).context("serializing removal identity")?;
+        self.store
+            .record_install_with_removal(id, version, Some((&current, true)), Some(&record))
             .context("rollback restored files but recording failed; installation state remains uncertain")?;
         self.store.event(
             "rollback_ok",
@@ -1569,6 +1717,17 @@ impl Engine {
         rep: &mut UpdateReport,
         target: Option<(&Path, bool)>,
     ) -> Result<()> {
+        self.record_install_with_extras(app, rep, target, None, &[])
+    }
+
+    fn record_install_with_extras(
+        &self,
+        app: &AppFile,
+        rep: &mut UpdateReport,
+        target: Option<(&Path, bool)>,
+        package: Option<&str>,
+        installed: &[String],
+    ) -> Result<()> {
         let version = rep.to.as_deref().context("missing installation target")?;
         rep.installed = true;
         let supported = match &app.source_kind {
@@ -1583,27 +1742,179 @@ impl Engine {
             self.store.forget_ownership(&app.id)?;
         }
         let target = target
-            .map(|(path, is_dir)| -> Result<_> {
-                let path = if path.is_absolute() {
-                    path.to_path_buf()
-                } else {
-                    std::env::current_dir()?.join(path)
-                };
-                Ok((path, is_dir))
-            })
+            .map(|(path, is_dir)| -> Result<_> { Ok((absolute_path(path)?, is_dir)) })
             .transpose()?;
+        let record =
+            self.build_removal_record(app, Some(version), target.as_ref(), package, installed)?;
+        let record = serde_json::to_string(&record).context("serializing removal identity")?;
         self.store
-            .record_install(
+            .record_install_with_removal(
                 &app.id,
                 version,
                 target
                     .as_ref()
                     .map(|(path, is_dir)| (path.as_path(), *is_dir)),
+                Some(&record),
             )
             .context("recording installed version")?;
         rep.recorded = true;
         rep.actions.push(format!("set installed = {version}"));
         Ok(())
+    }
+
+    /// Capture the provider identity and explicit removal hook that apply to
+    /// this installation. This runs after every successful install; managed
+    /// ownership evidence remains separate.
+    fn build_removal_record(
+        &self,
+        app: &AppFile,
+        version: Option<&str>,
+        target: Option<&(PathBuf, bool)>,
+        package: Option<&str>,
+        installed: &[String],
+    ) -> Result<RemovalRecord> {
+        let source_checkout = match &app.source_kind {
+            SourceKind::SourceBuild(sb) => {
+                let (path, managed) = match sb.source_dir.as_deref() {
+                    Some(dir) => (config::expand_tilde(dir), false),
+                    None => (self.home.src().join(&app.id), true),
+                };
+                Some(RecordedCheckout {
+                    path: absolute_path(&path)?,
+                    managed,
+                })
+            }
+            _ => None,
+        };
+        let apt = match &app.source_kind {
+            SourceKind::Apt(cfg) => Some(AptIdentity {
+                package: cfg.package.clone(),
+                action: cfg.remove_action,
+            }),
+            _ => None,
+        };
+        let flatpak = match &app.source_kind {
+            SourceKind::Flatpak(cfg) => Some(FlatpakIdentity {
+                app_id: cfg.app_id.clone(),
+                remote: cfg.remote.clone(),
+                user: cfg.user,
+                version_field: cfg.version_field.clone(),
+                branch_regex: cfg.branch_regex.clone(),
+            }),
+            _ => None,
+        };
+        let deb = matches!(app.install.kind, InstallType::Deb).then(|| DebIdentity {
+            package: package.map(str::to_owned),
+        });
+        let external = match &app.install.kind {
+            InstallType::External(name) => Some(ExternalIdentity {
+                installer: name.clone(),
+                installed: installed.iter().map(PathBuf::from).collect(),
+                config: app.install.extra_table(),
+            }),
+            _ => None,
+        };
+        Ok(RemovalRecord {
+            format: crate::removal::FORMAT,
+            provider: app.provider.clone(),
+            install_kind: app.install.kind.key(),
+            installed_version: version.map(str::to_owned),
+            target: target.map(|(path, is_dir)| RecordedTarget {
+                path: path.clone(),
+                is_dir: *is_dir,
+            }),
+            source_checkout,
+            apt,
+            flatpak,
+            deb,
+            external,
+            provider_hook: self.removal_hook_spec(app),
+        })
+    }
+
+    /// Build the unrendered explicit removal hook from current configuration.
+    /// Dynamic values are inserted by [`StoredRemovalHook::render`].
+    fn removal_hook_spec(&self, app: &AppFile) -> Option<StoredRemovalHook> {
+        let timeout_secs = app.install.timeout_secs.unwrap_or(600);
+        let command = |source: &str,
+                       template: &[String],
+                       vars: BTreeMap<String, String>|
+         -> StoredRemovalHook {
+            StoredRemovalHook {
+                source: source.into(),
+                template: template.to_vec(),
+                vars,
+                timeout_secs,
+                plugin: None,
+            }
+        };
+        let app_var = || BTreeMap::from([("app".to_string(), app.id.clone())]);
+        match &app.source_kind {
+            SourceKind::Command(cfg) => {
+                if let Some(template) = &cfg.remove_cmd {
+                    return Some(command("command.remove_cmd", template, app_var()));
+                }
+            }
+            SourceKind::DockerRegistry(cfg) => {
+                if let Some(template) = &cfg.remove_cmd {
+                    let (registry, repo) =
+                        provider::docker_registry::split_image(&cfg.image).ok()?;
+                    let mut vars = app_var();
+                    vars.insert("image".into(), cfg.image.clone());
+                    vars.insert("registry".into(), registry);
+                    vars.insert("repo".into(), repo);
+                    return Some(command("docker-registry.remove_cmd", template, vars));
+                }
+            }
+            SourceKind::Apt(cfg) => {
+                let mut vars = app_var();
+                vars.insert("package".into(), cfg.package.clone());
+                if let Some(template) = &cfg.remove_cmd {
+                    return Some(command("apt.remove_cmd", template, vars));
+                }
+                if let Some(action) = cfg.remove_action {
+                    return Some(command(
+                        "apt.remove_action",
+                        &[
+                            "apt-get".into(),
+                            action.as_str().into(),
+                            "-y".into(),
+                            "{package}".into(),
+                        ],
+                        vars,
+                    ));
+                }
+            }
+            SourceKind::Flatpak(cfg) => {
+                if let Some(template) = &cfg.remove_cmd {
+                    let mut vars = app_var();
+                    vars.insert("app_id".into(), cfg.app_id.clone());
+                    vars.insert("remote".into(), cfg.remote.clone());
+                    vars.insert(
+                        "scope".into(),
+                        if cfg.user { "--user" } else { "--system" }.into(),
+                    );
+                    return Some(command("flatpak.remove_cmd", template, vars));
+                }
+            }
+            _ => {}
+        }
+
+        match &app.install.kind {
+            InstallType::None => None,
+            InstallType::External(name) => Some(StoredRemovalHook {
+                source: format!("external installer '{name}' uninstall"),
+                template: Vec::new(),
+                vars: BTreeMap::new(),
+                timeout_secs,
+                plugin: installer::external_named(&self.global, name),
+            }),
+            _ => app
+                .install
+                .uninstall_cmd
+                .as_ref()
+                .map(|template| command("install.uninstall_cmd", template, app_var())),
+        }
     }
 
     fn integration_failure(&self, app: &str, rep: &mut UpdateReport, detail: String) {
@@ -1711,7 +2022,13 @@ impl Engine {
         }
         self.save_ownership(&app.id, &owned)
             .context("recording installation ownership")?;
-        self.record_install(app, rep, target)?;
+        self.record_install_with_extras(
+            app,
+            rep,
+            target,
+            outcome.package.as_deref(),
+            &outcome.installed,
+        )?;
         if let Some(pubn) = outcome.publication {
             if !app.install.link_bins.is_empty() {
                 let mut allowed = Vec::new();
@@ -2266,150 +2583,516 @@ impl Engine {
         self.save_ownership(&app.id, &entries)
     }
 
-    fn removal_preview(&self, id: &str, uninstall: bool) -> Result<RemovalPreview> {
-        let app = self
-            .load_apps()?
-            .into_iter()
-            .find(|app| app.id == id)
-            .with_context(|| format!("unknown app '{id}'"))?;
+    fn app_config_path(&self, id: &str) -> Result<Option<PathBuf>> {
+        let dir = self.home.apps_d();
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.file_stem().and_then(|s| s.to_str()) == Some(id)
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json"))
+            {
+                found.push(path);
+            }
+        }
+        found.sort();
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.pop()),
+            _ => bail!(
+                "multiple configuration files for '{id}': {}",
+                found
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// Read the persisted removal identity. This is separate from ownership
+    /// evidence and is available after `apps.d` configuration is removed.
+    pub fn removal_record(&self, id: &str) -> Result<Option<RemovalRecord>> {
+        let Some(raw) = self.store.removal_record(id)? else {
+            return Ok(None);
+        };
+        RemovalRecord::parse(&raw).map(Some)
+    }
+
+    /// Recognized staging directories created by `stage_directory`.
+    fn recognized_staging(&self, id: &str) -> Result<Vec<PathBuf>> {
+        let app = self.home.installs().join(id);
+        let mut found = Vec::new();
+        for parent in [app.clone(), app.join("retained")] {
+            match std::fs::symlink_metadata(&parent) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspecting {}", parent.display()));
+                }
+                Ok(meta) if !meta.file_type().is_dir() => continue,
+                Ok(_) => {}
+            }
+            for entry in std::fs::read_dir(&parent)? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let recognized = name
+                    .strip_prefix(".updatium-staging-")
+                    .is_some_and(|suffix| {
+                        suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+                    });
+                if !recognized || !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let path = entry.path();
+                let marker = path.with_extension("owner");
+                if std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file())
+                    && std::fs::read(&marker).is_ok_and(|bytes| bytes == b"updatium-staging-v1\n")
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        Ok(found)
+    }
+
+    fn forget_preview(
+        &self,
+        id: &str,
+        app: Option<&AppFile>,
+        record: Option<&RemovalRecord>,
+    ) -> Result<ForgetPreview> {
+        let downloads_path = crate::cleanup::download_cache_dir(&self.home, id);
+        let downloads = match std::fs::symlink_metadata(&downloads_path) {
+            Ok(_) => Some(downloads_path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspecting {}", downloads_path.display()));
+            }
+        };
+        let source_checkout = record
+            .and_then(|record| record.source_checkout.as_ref())
+            .filter(|checkout| {
+                checkout.managed
+                    && checkout.path.starts_with(self.home.src())
+                    && checkout.path != self.home.src()
+            })
+            .map(|checkout| checkout.path.clone())
+            .or_else(|| {
+                app.and_then(|app| match &app.source_kind {
+                    SourceKind::SourceBuild(build) if build.source_dir.is_none() => {
+                        Some(self.home.src().join(&app.id))
+                    }
+                    _ => None,
+                })
+            });
+        let source_checkout = match source_checkout {
+            Some(path) => match std::fs::symlink_metadata(&path) {
+                Ok(_) => Some(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("inspecting {}", path.display()));
+                }
+            },
+            None => None,
+        };
+        Ok(ForgetPreview {
+            configuration: self.app_config_path(id)?,
+            downloads,
+            retained_snapshots: crate::retention::pending_removal(&self.home, id)?,
+            staging: self.recognized_staging(id)?,
+            source_checkout,
+            database_rows: true,
+            history_events: true,
+        })
+    }
+
+    fn removal_plan(
+        &self,
+        id: &str,
+        uninstall: bool,
+        selection: RemovalSelection,
+    ) -> Result<RemovalPlan> {
+        let app = self.load_apps()?.into_iter().find(|app| app.id == id);
+        if app.is_none() && !self.store.has_local_state(id)? {
+            bail!("unknown app '{id}'");
+        }
         if let Some(version) = self.store.pending_update(id)? {
             bail!("update to {version} is pending or interrupted; resolve it before removal");
         }
-        let mut preview = RemovalPreview {
-            app_id: id.to_owned(), operation: if uninstall { "uninstall" } else { "untrack" }.into(),
-            removable: Vec::new(), preserved: Vec::new(),
-            limitations: vec!["History and application data are retained; external commands and package-manager effects are not reversed.".into()],
-        };
-        if !uninstall {
-            let dir = self.home.apps_d();
-            for entry in std::fs::read_dir(&dir)? {
-                let path = entry?.path();
-                if path.file_stem().and_then(|s| s.to_str()) == Some(id)
-                    && path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json"))
-                {
-                    preview.removable.push(path.display().to_string());
-                }
-            }
-            anyhow::ensure!(
-                preview.removable.len() == 1,
-                "expected exactly one configuration file for '{id}'"
-            );
-            preview
-                .preserved
-                .push("Installation, recorded state, ownership evidence, and history".into());
+        let scopes = if uninstall {
+            selection.scopes()
         } else {
+            Vec::new()
+        };
+        let mut preview = RemovalPreview {
+            app_id: id.to_owned(),
+            operation: if uninstall { "uninstall" } else { "untrack" }.into(),
+            scopes,
+            removable: Vec::new(),
+            preserved: Vec::new(),
+            limitations: Vec::new(),
+            provider_removal: None,
+            forget: None,
+            actions: Vec::new(),
+        };
+        let mut managed_clearable = false;
+        let mut provider_plan = None;
+        if !uninstall {
+            let app = app
+                .as_ref()
+                .with_context(|| format!("unknown app '{id}'; untrack requires configuration"))?;
+            let path = self.app_config_path(&app.id)?.with_context(|| {
+                format!("expected exactly one configuration file for '{}'", app.id)
+            })?;
+            preview.removable.push(path.display().to_string());
             preview.preserved.push(
-                "Configuration, history, application data, retained snapshots and caches".into(),
+                "Installation, recorded state, ownership evidence, history, caches, and retained snapshots"
+                    .into(),
             );
-            preview.limitations.push("Only individually recorded, unchanged files and links are removed; legacy, adopted, external and modified files are preserved.".into());
-            preview.limitations.push("Empty parent directories of removed managed files may also be removed; unowned directories are preserved.".into());
-            let entries = self.ownership_entries(id)?;
-            let mut paths = std::collections::BTreeMap::<PathBuf, bool>::new();
-            for entry in &entries {
-                let matches = ownership::matches(entry)?;
-                paths
-                    .entry(entry.path.clone())
-                    .and_modify(|v| *v |= matches)
-                    .or_insert(matches);
-            }
-            for (path, matches) in paths {
-                if matches {
-                    preview.removable.push(path.display().to_string());
-                } else if path.symlink_metadata().is_ok() {
-                    preview
-                        .preserved
-                        .push(format!("modified or unverified: {}", path.display()));
+            preview.limitations.push(
+                "Untrack removes only the app configuration; it does not reverse installation or provider effects."
+                    .into(),
+            );
+        } else {
+            let raw_record = self.store.removal_record(id)?;
+            let record = raw_record
+                .as_deref()
+                .and_then(|raw| RemovalRecord::parse(raw).ok());
+            preview.limitations.push(
+                "Only individually recorded, fingerprint-matching files and links are removed; legacy, adopted, external, and modified targets are preserved."
+                    .into(),
+            );
+            preview.limitations.push(
+                "Empty parent directories of removed managed files may also be removed; unowned directories are preserved."
+                    .into(),
+            );
+            if selection.managed {
+                let entries = self.ownership_entries(id)?;
+                let mut paths = std::collections::BTreeMap::<PathBuf, bool>::new();
+                for entry in &entries {
+                    let matches = ownership::matches(entry)?;
+                    paths
+                        .entry(entry.path.clone())
+                        .and_modify(|value| *value |= matches)
+                        .or_insert(matches);
                 }
-            }
-            if entries.is_empty() {
-                preview.preserved.push(
-                    "Installation has no ownership manifest; installed state is retained".into(),
-                );
-            }
-            if let Some((root, true)) = self.store.install_target(id)? {
-                if root
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_type().is_dir())
-                {
-                    for item in walkdir::WalkDir::new(&root)
-                        .follow_links(false)
-                        .min_depth(1)
+                let mut obstructed = entries.is_empty();
+                for (path, matches) in paths {
+                    if matches {
+                        preview.removable.push(path.display().to_string());
+                    } else if path.symlink_metadata().is_ok() {
+                        obstructed = true;
+                        preview
+                            .preserved
+                            .push(format!("modified or unverified: {}", path.display()));
+                    }
+                }
+                if entries.is_empty() {
+                    preview.preserved.push(
+                        "Installation has no ownership manifest; installed state is retained"
+                            .into(),
+                    );
+                }
+                if let Some((root, true)) = self.store.install_target(id)? {
+                    if root
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_dir())
                     {
-                        let item =
-                            item.with_context(|| format!("inspecting {}", root.display()))?;
-                        let owned = if item.file_type().is_dir() {
-                            entries.iter().any(|entry| {
-                                entry.installation && entry.path.starts_with(item.path())
-                            })
-                        } else {
-                            entries
-                                .iter()
-                                .any(|entry| entry.installation && entry.path == item.path())
-                        };
-                        if !owned {
-                            preview
-                                .preserved
-                                .push(format!("unowned: {}", item.path().display()));
+                        for item in walkdir::WalkDir::new(&root)
+                            .follow_links(false)
+                            .min_depth(1)
+                        {
+                            let item =
+                                item.with_context(|| format!("inspecting {}", root.display()))?;
+                            let owned = if item.file_type().is_dir() {
+                                entries.iter().any(|entry| {
+                                    entry.installation && entry.path.starts_with(item.path())
+                                })
+                            } else {
+                                entries
+                                    .iter()
+                                    .any(|entry| entry.installation && entry.path == item.path())
+                            };
+                            if !owned {
+                                obstructed = true;
+                                preview
+                                    .preserved
+                                    .push(format!("unowned: {}", item.path().display()));
+                            }
                         }
                     }
                 }
-            }
-            if entries.iter().any(|entry| entry.installation) && preview.preserved.len() == 1 {
-                preview.limitations.push("Installed state is cleared only if all recorded installation files are absent and the managed directory can be removed.".into());
+                managed_clearable = !obstructed && entries.iter().any(|entry| entry.installation);
+                if managed_clearable {
+                    preview.limitations.push(
+                        "Installed state is cleared only if all recorded installation files are absent and the managed directory can be removed."
+                            .into(),
+                    );
+                } else {
+                    preview.preserved.push(
+                        "Installed state is retained when installation ownership is incomplete or files remain"
+                            .into(),
+                    );
+                }
             } else {
-                preview.preserved.push("Installed state is retained when installation ownership is incomplete or files remain".into());
+                preview.preserved.push(
+                    "Installation files, binary links, and desktop entries (managed scope not selected)"
+                        .into(),
+                );
             }
-            let _ = app;
+            if selection.provider {
+                let version = self
+                    .store
+                    .state(id)?
+                    .and_then(|state| state.installed_version)
+                    .or_else(|| {
+                        record
+                            .as_ref()
+                            .and_then(|record| record.installed_version.clone())
+                    });
+                let target = self
+                    .store
+                    .install_target(id)?
+                    .map(|(path, _)| path)
+                    .or_else(|| {
+                        record
+                            .as_ref()
+                            .and_then(|record| record.target.as_ref())
+                            .map(|target| target.path.clone())
+                    });
+                let package = record
+                    .as_ref()
+                    .and_then(|record| record.deb.as_ref())
+                    .and_then(|deb| deb.package.as_deref());
+                let (spec, extra, installed, proxy) = if let Some(app) = &app {
+                    let spec = self.removal_hook_spec(app).with_context(|| {
+                        format!(
+                            "provider-level removal is not configured for '{id}'; configure a provider remove_cmd/remove_action or [install] uninstall_cmd, or omit --provider"
+                        )
+                    })?;
+                    let installed = record
+                        .as_ref()
+                        .and_then(|record| record.external.as_ref())
+                        .map(|external| external.installed.clone())
+                        .unwrap_or_default();
+                    (
+                        spec,
+                        app.install.extra_table(),
+                        installed,
+                        self.app_proxy(app).map(str::to_owned),
+                    )
+                } else {
+                    let raw = raw_record.as_deref().with_context(|| {
+                        format!(
+                            "configuration for '{id}' is missing and no persisted removal record exists; reinstall or restore configuration"
+                        )
+                    })?;
+                    let stored = RemovalRecord::parse(raw).context(
+                        "persisted removal record is invalid; reinstall or restore configuration",
+                    )?;
+                    let spec = stored.provider_hook.clone().with_context(|| {
+                        format!(
+                            "configuration for '{id}' is missing and its persisted removal record has no provider removal hook; reinstall or restore configuration"
+                        )
+                    })?;
+                    let external = stored.external.as_ref();
+                    (
+                        spec,
+                        external
+                            .map(|external| external.config.clone())
+                            .unwrap_or_else(|| serde_json::json!({})),
+                        external
+                            .map(|external| external.installed.clone())
+                            .unwrap_or_default(),
+                        self.global.proxy.clone(),
+                    )
+                };
+                let hook = spec.render(
+                    id,
+                    version.as_deref(),
+                    target.as_deref(),
+                    package,
+                    &self.home.install_current(id),
+                )?;
+                preview.provider_removal = Some(hook.clone());
+                preview.limitations.push(
+                    "Provider removal runs exactly the rendered argv without adding sudo or another privilege escalation; external installer support is verified immediately before execution."
+                        .into(),
+                );
+                provider_plan = Some(ProviderRemovalPlan {
+                    hook,
+                    extra,
+                    installed,
+                    target,
+                    version,
+                    proxy,
+                });
+            } else {
+                preview
+                    .preserved
+                    .push("Provider/package-manager effects (provider scope not selected)".into());
+            }
+            if selection.forget {
+                preview.forget = Some(self.forget_preview(id, app.as_ref(), record.as_ref())?);
+                preview.limitations.push(
+                    "Forget permanently removes configuration, database rows, caches, retained snapshots, source-build checkout, and history; it cannot be undone."
+                        .into(),
+                );
+            } else {
+                preview.preserved.push(
+                    "Configuration, database rows, caches, retained snapshots, and history (forget scope not selected)"
+                        .into(),
+                );
+            }
         }
         preview.removable.sort();
         preview.preserved.sort();
         preview.limitations.sort();
-        Ok(preview)
+        Ok(RemovalPlan {
+            preview,
+            managed_clearable,
+            provider: provider_plan,
+        })
     }
 
     pub fn preview_untrack(&self, id: &str) -> Result<RemovalPreview> {
         let _lock = self.lock_app(id)?;
-        self.removal_preview(id, false)
+        Ok(self
+            .removal_plan(id, false, RemovalSelection::default())?
+            .preview)
     }
 
     pub fn apply_untrack(&self, id: &str, confirmed: &RemovalPreview) -> Result<RemovalPreview> {
         let _lock = self.lock_app(id)?;
-        let preview = self.removal_preview(id, false)?;
+        let plan = self.removal_plan(id, false, RemovalSelection::default())?;
         anyhow::ensure!(
-            &preview == confirmed,
+            plan.preview == *confirmed,
             "removal scope changed; preview and confirm again"
         );
-        let path = std::fs::read_dir(self.home.apps_d())?
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .find(|path| {
-                path.file_stem().and_then(|s| s.to_str()) == Some(id)
-                    && path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| matches!(s, "toml" | "yaml" | "yml" | "json"))
-            })
+        let path = self
+            .app_config_path(id)?
             .context("configuration disappeared before untracking")?;
         std::fs::remove_file(path)?;
-        Ok(preview)
+        Ok(plan.preview)
     }
 
     pub fn preview_uninstall(&self, id: &str) -> Result<RemovalPreview> {
-        let _lock = self.lock_app(id)?;
-        self.removal_preview(id, true)
+        self.preview_uninstall_with(id, RemovalSelection::managed_only())
     }
 
-    pub fn apply_uninstall(&self, id: &str, confirmed: &RemovalPreview) -> Result<RemovalPreview> {
+    pub fn preview_uninstall_with(
+        &self,
+        id: &str,
+        selection: RemovalSelection,
+    ) -> Result<RemovalPreview> {
         let _lock = self.lock_app(id)?;
-        let preview = self.removal_preview(id, true)?;
+        Ok(self.removal_plan(id, true, selection)?.preview)
+    }
+
+    pub async fn apply_uninstall(
+        &self,
+        id: &str,
+        confirmed: &RemovalPreview,
+    ) -> Result<RemovalPreview> {
+        let _lock = self.lock_app(id)?;
         anyhow::ensure!(
-            &preview == confirmed,
+            !confirmed.scopes.is_empty(),
+            "no removal scope selected; preview and select at least one scope"
+        );
+        let selection = RemovalSelection::from_scopes(&confirmed.scopes);
+        let plan = self.removal_plan(id, true, selection)?;
+        let mut expected = confirmed.clone();
+        expected.actions.clear();
+        anyhow::ensure!(
+            plan.preview == expected,
             "removal scope changed; preview and confirm again"
         );
+        let mut actions = Vec::new();
+        if selection.provider {
+            let provider = plan
+                .provider
+                .as_ref()
+                .context("provider removal hook disappeared before execution")?;
+            actions.extend(self.run_provider_removal(id, provider).await?);
+        }
+        if selection.managed {
+            self.apply_managed_removal(id, &plan, &mut actions)?;
+        }
+        if selection.forget {
+            let forget = plan
+                .preview
+                .forget
+                .as_ref()
+                .context("forget scope disappeared before execution")?;
+            self.apply_forget(id, forget, &mut actions)?;
+        }
+        let mut result = plan.preview;
+        result.actions = actions;
+        Ok(result)
+    }
+
+    async fn run_provider_removal(
+        &self,
+        id: &str,
+        provider: &ProviderRemovalPlan,
+    ) -> Result<Vec<String>> {
+        let hook = &provider.hook;
+        if let Some(plugin) = hook.plugin() {
+            let ctx = installer::ExternalUninstallCtx {
+                app_id: id,
+                version: provider.version.as_deref(),
+                extra: &provider.extra,
+                home: &self.home,
+                target: provider.target.as_deref(),
+                installed: &provider.installed,
+            };
+            let mut actions = vec![format!("provider removal via `{}`", hook.argv.join(" "))];
+            actions.extend(plugin.uninstall(&ctx, hook.timeout_secs).await?);
+            return Ok(actions);
+        }
+        let out = exec::run_bounded(
+            &hook.argv,
+            std::time::Duration::from_secs(hook.timeout_secs),
+            64 * 1024,
+            None,
+            &[],
+            provider.proxy.as_deref(),
+        )
+        .await
+        .with_context(|| format!("running provider removal `{}`", hook.argv.join(" ")))?;
+        anyhow::ensure!(
+            out.status,
+            "provider removal `{}` failed ({}){}",
+            hook.argv.join(" "),
+            out.code
+                .map(|code| format!("exit code {code}"))
+                .unwrap_or_else(|| "terminated by signal".into()),
+            if out.stderr_tail.is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", out.stderr_tail)
+            }
+        );
+        Ok(vec![format!(
+            "provider removal via `{}`",
+            hook.argv.join(" ")
+        )])
+    }
+
+    fn apply_managed_removal(
+        &self,
+        id: &str,
+        plan: &RemovalPlan,
+        actions: &mut Vec<String>,
+    ) -> Result<()> {
         let entries = self.ownership_entries(id)?;
         let mut paths = std::collections::BTreeSet::new();
         for entry in &entries {
@@ -2417,15 +3100,25 @@ impl Engine {
                 paths.insert(entry.path.clone());
             }
         }
+        let mut removed = 0;
         for path in &paths {
-            std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+            match std::fs::remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+            }
         }
-        let installation: Vec<_> = entries.iter().filter(|e| e.installation).collect();
-        let mut clear = !installation.is_empty()
-            && preview.preserved.len() == 1
+        if removed != 0 {
+            actions.push(format!("removed {removed} owned path(s)"));
+        }
+        let installation: Vec<_> = entries.iter().filter(|entry| entry.installation).collect();
+        let mut clear = plan.managed_clearable
+            && !installation.is_empty()
             && installation
                 .iter()
-                .all(|e| e.path.symlink_metadata().is_err());
+                .all(|entry| entry.path.symlink_metadata().is_err());
         if let Some((root, true)) = self.store.install_target(id)? {
             let current = self.home.install_current(id);
             let current = if current.is_absolute() {
@@ -2449,21 +3142,75 @@ impl Engine {
                     }
                 }
                 let mut parents: Vec<_> = parents.into_iter().collect();
-                parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+                parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
                 for path in parents {
                     let _ = std::fs::remove_dir(path);
                 }
                 clear &= root
                     .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             } else {
                 clear = false;
             }
         }
         if clear {
             self.store.clear_installed(id)?;
+            actions.push("cleared recorded installed state".into());
         }
-        Ok(preview)
+        Ok(())
+    }
+
+    fn apply_forget(
+        &self,
+        id: &str,
+        forget: &ForgetPreview,
+        actions: &mut Vec<String>,
+    ) -> Result<()> {
+        if let Some(path) = &forget.configuration {
+            match std::fs::remove_file(path) {
+                Ok(()) => actions.push(format!("removed configuration {}", path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error).with_context(|| format!("removing {}", path.display()));
+                }
+            }
+        }
+        if let Some(path) = &forget.downloads {
+            remove_cache_entry(path)?;
+            actions.push(format!("removed download cache {}", path.display()));
+        }
+        for path in &forget.retained_snapshots {
+            std::fs::remove_dir_all(path)
+                .with_context(|| format!("removing retained snapshot {}", path.display()))?;
+            actions.push(format!("removed retained snapshot {}", path.display()));
+        }
+        for path in &forget.staging {
+            std::fs::remove_dir_all(path)
+                .with_context(|| format!("removing staging directory {}", path.display()))?;
+            let _ = std::fs::remove_file(path.with_extension("owner"));
+            actions.push(format!("removed staging directory {}", path.display()));
+        }
+        if let Some(path) = &forget.source_checkout {
+            anyhow::ensure!(
+                path.starts_with(self.home.src()) && path != &self.home.src(),
+                "refusing to remove unmanaged source checkout {}",
+                path.display()
+            );
+            remove_cache_entry(path)?;
+            let _ = std::fs::remove_dir(self.home.src());
+            actions.push(format!(
+                "removed managed source checkout {}",
+                path.display()
+            ));
+        }
+        let app_root = self.home.installs().join(id);
+        let _ = std::fs::remove_dir(app_root.join("retained"));
+        let _ = std::fs::remove_dir(&app_root);
+        self.store.forget_app(id)?;
+        actions.push(format!(
+            "forgot database rows, ownership evidence, and history for '{id}'"
+        ));
+        Ok(())
     }
 
     pub(crate) fn lock_app(&self, id: &str) -> Result<std::fs::File> {
@@ -2473,8 +3220,23 @@ impl Engine {
             .create(true)
             .write(true)
             .open(locks.join(app_key(id)))?;
-        lock.try_lock()
-            .with_context(|| format!("another update or approval of '{id}' is running"))?;
+        // A concurrent fork in another thread can briefly inherit the file
+        // description before its exec closes it. Retry only that bounded
+        // window; a real concurrent operation still fails.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("another update or approval of '{id}' is running")
+                    });
+                }
+            }
+        }
         Ok(lock)
     }
 
@@ -2623,6 +3385,173 @@ mod tests {
 
     fn sha256(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn removal_record_captures_each_shape_and_provider_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let engine = Engine::new(Some(home.path())).unwrap();
+        let current = engine.home.install_current("pkg");
+
+        let apt = AppFile::parse(
+            r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            remove_action = "purge"
+            "#,
+            "apps.d/pkg.toml",
+        )
+        .unwrap();
+        let record = engine
+            .build_removal_record(&apt, Some("1.0.0"), None, None, &[])
+            .unwrap();
+        let identity = record.apt.as_ref().expect("apt identity");
+        assert_eq!(identity.package, "demo");
+        assert_eq!(identity.action, Some(crate::config::AptRemoveAction::Purge));
+        let hook = record
+            .provider_hook
+            .as_ref()
+            .unwrap()
+            .render("pkg", Some("1:2.0-1"), None, None, &current)
+            .unwrap();
+        assert_eq!(hook.argv, ["apt-get", "purge", "-y", "demo"]);
+        assert_eq!(hook.source, "apt.remove_action");
+
+        let flatpak = AppFile::parse(
+            r#"
+            id = "flat"
+            provider = "flatpak"
+            app_id = "org.example.Flat"
+            remote = "flathub"
+            user = false
+            remove_cmd = ["flatpak", "uninstall", "{scope}", "{app_id}"]
+            "#,
+            "apps.d/flat.toml",
+        )
+        .unwrap();
+        let record = engine
+            .build_removal_record(&flatpak, Some("1.0.0"), None, None, &[])
+            .unwrap();
+        let identity = record.flatpak.as_ref().expect("flatpak identity");
+        assert!(!identity.user);
+        assert_eq!(identity.app_id, "org.example.Flat");
+        let hook = record
+            .provider_hook
+            .as_ref()
+            .unwrap()
+            .render("flat", None, None, None, &current)
+            .unwrap();
+        assert_eq!(
+            hook.argv,
+            ["flatpak", "uninstall", "--system", "org.example.Flat"]
+        );
+
+        let deb = AppFile::parse(
+            r#"
+            id = "deb"
+            provider = "github-releases"
+            repo = "owner/repo"
+            [install]
+            type = "deb"
+            uninstall_cmd = ["dpkg", "--remove", "{package}"]
+            "#,
+            "apps.d/deb.toml",
+        )
+        .unwrap();
+        let deb_path = home.path().join("demo.deb");
+        let record = engine
+            .build_removal_record(
+                &deb,
+                Some("1.0.0"),
+                Some(&(deb_path.clone(), false)),
+                Some("demo"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(record.install_kind, "deb");
+        assert_eq!(
+            record.deb.as_ref().unwrap().package.as_deref(),
+            Some("demo")
+        );
+        assert_eq!(
+            record.target.as_ref().unwrap().path.as_path(),
+            deb_path.as_path()
+        );
+        assert!(!record.target.as_ref().unwrap().is_dir);
+        let hook = record
+            .provider_hook
+            .as_ref()
+            .unwrap()
+            .render(
+                "deb",
+                Some("1.0.0"),
+                Some(&deb_path),
+                Some("demo"),
+                &current,
+            )
+            .unwrap();
+        assert_eq!(hook.argv, ["dpkg", "--remove", "demo"]);
+
+        let image = AppFile::parse(
+            r#"
+            id = "img"
+            provider = "html-links"
+            url = "https://example.com/"
+            link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+            version_capture = '(?P<version>\d+\.\d+\.\d+)'
+            [install]
+            type = "appimage"
+            "#,
+            "apps.d/img.toml",
+        )
+        .unwrap();
+        let image_path = home.path().join("Apps/Demo.AppImage");
+        let record = engine
+            .build_removal_record(
+                &image,
+                Some("1.0.0"),
+                Some(&(image_path.clone(), false)),
+                None,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(record.install_kind, "appimage");
+        assert_eq!(
+            record.target.as_ref().unwrap().path.as_path(),
+            image_path.as_path()
+        );
+        assert!(!record.target.as_ref().unwrap().is_dir);
+
+        let source = AppFile::parse(
+            r#"
+            id = "srcapp"
+            provider = "source-build"
+            repo_url = "https://example.com/repo.git"
+            ref_regex = '^refs/tags/v\d+$'
+            [build]
+            steps = [["true"]]
+            tracked_files = ["Cargo.toml"]
+            artifacts = ["tool"]
+            [install]
+            type = "dir"
+            "#,
+            "apps.d/srcapp.toml",
+        )
+        .unwrap();
+        let record = engine
+            .build_removal_record(
+                &source,
+                Some("1.0.0"),
+                Some(&(engine.home.install_current("srcapp"), true)),
+                None,
+                &[],
+            )
+            .unwrap();
+        let checkout = record.source_checkout.as_ref().expect("checkout");
+        assert!(checkout.managed);
+        assert_eq!(checkout.path, home.path().join("state/src/srcapp"));
+        assert!(record.target.as_ref().unwrap().is_dir);
     }
 
     #[tokio::test]

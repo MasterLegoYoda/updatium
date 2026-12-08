@@ -19,6 +19,7 @@ pub mod onboarding_validation;
 pub mod policy;
 pub mod provider;
 pub mod recipes;
+pub mod removal;
 mod retention;
 pub mod self_update;
 pub mod store;

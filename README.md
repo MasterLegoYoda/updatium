@@ -417,12 +417,14 @@ the marker clears after a successful retry. Retrying user-supplied commands or
 external plugins can repeat side effects, so inspect those before forcing.
 
 Updates and approvals for the same app ID under the same Updatium home use a
-nonblocking per-app lock; a concurrent operation is refused. This protects the
-managed checkout, staging, download use, and installed-state writes of those
-operations. Download caches are isolated by app ID. Locks are advisory and do
-not protect files from unrelated programs, different Updatium homes, or different
-app IDs configured to share a checkout or installation target. Avoid sharing
-those paths across concurrently updated apps.
+nonblocking per-app lock; a concurrent operation is refused. Acquisition retries
+for a short bounded window so a file descriptor transiently inherited by a
+concurrent fork/exec does not produce a false “operation running” error. This
+protects the managed checkout, staging, download use, and installed-state writes
+of those operations. Download caches are isolated by app ID. Locks are advisory
+and do not protect files from unrelated programs, different Updatium homes, or
+different app IDs configured to share a checkout or installation target. Avoid
+sharing those paths across concurrently updated apps.
 
 Cancelling a running Updatium command future requests termination of its direct
 child. On timeout, Updatium also waits up to one second for the child to be
@@ -617,7 +619,8 @@ target = "~/Applications"         # appimage only; default ~/Applications
 bin_glob = ["bin/llama-cli"]      # archive: staged paths published into current/
 link_bins = ["llama-cli"]         # names symlinked into ~/.local/bin
 install_cmd = ["sudo", "apt-get", "install", "-y", "--allow-downgrades", "{download}"]  # deb only
-timeout_secs = 600                # deb and external installers only
+uninstall_cmd = ["sudo", "apt-get", "remove", "-y", "pkg"]  # builtin shape removal hook; never implicit
+timeout_secs = 600                # deb, external installers, and removal hooks
 
 [install.desktop]
 name = "FreeCAD"
@@ -777,7 +780,8 @@ See “Checksums, sizes, and verification” above for read limits and failure
 behavior.
 
 **`command`** — `check_cmd` (argv; newline-separated versions on stdout),
-optional `apply_cmd` (`{version}` substituted; omit = track-only).
+optional `apply_cmd` (`{version}` substituted; omit = track-only), optional
+`remove_cmd` (only consulted by `uninstall --provider`).
 
 **`source-build`** — `repo_url`, `ref_regex` (matched against full
 `refs/tags/<tag>` names from Git and optional GitHub releases), optional
@@ -786,11 +790,17 @@ optional `apply_cmd` (`{version}` substituted; omit = track-only).
 
 **`docker-registry`** — `image`
 (`docker.io/<owner>/<name>`, bare `owner/name`, or `<registry>/<host-path>`),
-`tag_regex`, required `pull_cmd`, optional `redeploy_cmd`, `api_base`.
-`{version}`, `{image}`, `{registry}`, `{repo}` are substitutable in commands.
+`tag_regex`, required `pull_cmd`, optional `redeploy_cmd`, optional `remove_cmd`,
+`api_base`. `{version}`, `{image}`, `{registry}`, `{repo}` are substitutable in
+commands. `remove_cmd` is only consulted by `uninstall --provider`.
 
 **`apt`** — `package` (required), optional `apply_cmd` (omit = track-only;
-`{package}` and `{version}` substitutable). `check` reads the `Candidate:`
+`{package}` and `{version}` substitutable). Removal is explicit: either
+`remove_cmd` (only consulted by `uninstall --provider`) or
+`remove_action = "remove" | "purge"`, which opts in to the built-in
+`apt-get <remove|purge> -y <package>` hook. The two are mutually exclusive and
+neither adds `sudo`; run `updatium` with the privilege you intend. `check` reads
+the `Candidate:`
 version from `apt-cache policy <package>`; no candidate means no release.
 Installed and candidate versions use Debian/dpkg ordering, including epochs,
 revisions and `~`; configure `installed_version_cmd` to return a Debian version.
@@ -800,8 +810,10 @@ privilege-escalation prefix such as `sudo -n apt-get install --only-upgrade -y`.
 **`flatpak`** — `app_id` and `remote` (required), `user` (default true:
 `--user` scope; false = `--system`), `version_field`
 (`"version" | "branch" | "auto"`, default `auto`: Version column when non-empty
-else Branch), optional `branch_regex` (filter on branch), and optional `apply_cmd`
-(omit = track-only; `{app_id}`, `{remote}`, `{version}` substitutable). Multiple
+else Branch), optional `branch_regex` (filter on branch), optional `apply_cmd`
+(omit = track-only; `{app_id}`, `{remote}`, `{version}` substitutable), and
+optional `remove_cmd` (only consulted by `uninstall --provider`; `{scope}` is
+substituted with the configured `--user` or `--system` flag). Multiple
 matching branches are rejected: select one with an anchored filter such as
 `^stable$`, and ensure the apply command targets the same branch. Flatpak refs
 are not ordered against other branches. If `version_field = "branch"`, a fixed
@@ -913,7 +925,9 @@ within an invocation, the command refuses and must be reviewed again.
 updatium untrack myapp                  # preview removing only its configuration
 updatium untrack myapp --yes            # retain installation and state
 updatium uninstall myapp                # preview owned files and integration
-updatium uninstall myapp --yes          # keep configuration and history
+updatium uninstall myapp --yes          # same, applied
+updatium uninstall myapp --provider     # preview the configured removal hook only
+updatium uninstall myapp --managed --provider --forget --yes
 updatium verify myapp                   # re-hash recorded files; mutate nothing
 updatium cleanup myapp --downloads --staging
 updatium cleanup myapp --retained --yes # explicitly delete rollback snapshots
@@ -921,23 +935,77 @@ updatium cleanup myapp --retained --yes # explicitly delete rollback snapshots
 
 `untrack` removes the app's `apps.d` configuration, but leaves its installation,
 links, desktop entry, state, ownership records, caches, and history untouched.
-To use `uninstall` afterward, first restore a valid configuration with the same
-ID. For a managed removal before untracking, run `uninstall` first.
+`uninstall` does not require the app configuration. After every successful
+installation Updatium persists the install shape, provider identity (for
+example apt package, Flatpak refs/scope, `.deb` package name, AppImage path,
+managed tree, external plugin and claimed paths, source-build checkout), the
+installed version, and the explicit removal hook that was configured at that
+time. Managed and forget
+removal therefore work immediately after `untrack`; provider removal uses the
+persisted hook and refuses if none was recorded. A configured `source_dir` is
+recorded as unmanaged and is never deleted; only Updatium's
+`state/src/<id>` checkout is eligible for `--forget`.
 
-`uninstall` removes individually recorded files, binary links, and desktop entries
-only while their current fingerprints still match what Updatium recorded. It
-preserves unknown or modified files and adopted installations, including older
-installations without an ownership manifest. A configured destination or an
-old installed-version record by itself does not establish ownership. It may
-remove empty parent directories of removed files, but retains unrelated
-directories. Installed state is cleared only when all recorded installation
-files are gone and the managed tree can be removed; otherwise it is preserved.
-An authoritative `installed_version_cmd` may still observe an external install.
-Application data, external install directories, plugins, package managers,
-build/apply side effects, retained snapshots, caches, configuration, and
-history are not removed. Desktop entries created manually through Updatium are
-also recorded; existing unverified or modified entries are not overwritten or
-removed by its desktop command.
+`uninstall` supports three explicitly selected scopes. With no scope flag it
+keeps its historical default: `--managed` only. Passing any scope flag selects
+exactly the flags given, so combine them when several effects are intended.
+JSON output includes the selected scopes, the rendered provider argv, the
+forget plan, and, after application, the actions performed.
+
+- **`--managed`** removes individually recorded files, binary links, and desktop
+  entries only while their current fingerprints still match what Updatium
+  recorded. It preserves unknown or modified files and adopted installations,
+  including older installations without an ownership manifest. A configured
+  destination or an old installed-version record by itself does not establish
+  ownership. It may remove empty parent directories of removed files, but
+  retains unrelated directories. Installed state is cleared only when all
+  recorded installation files are gone and the managed tree can be removed;
+  otherwise it is preserved. Application data outside recorded paths is never
+  deleted. Desktop entries created manually through Updatium are also recorded;
+  existing unverified or modified entries are not overwritten or removed by its
+  desktop command.
+- **`--provider`** runs the one removal hook configured for the app's install
+  or provider shape. A hook is never inferred merely because a file, package,
+  or plugin is configured, and `--provider` without a hook is an error. The
+  preview shows the exact argv and timeout. Commands run as direct argv, never
+  through a shell, with no added `sudo` or other privilege escalation. Hooks
+  are:
+  - `[install] uninstall_cmd` for the builtin `appimage`, `archive`, `dir`,
+    and `deb` shapes. Placeholders: `{app}`, `{version}` (recorded installed
+    version), `{target}` (recorded install target), `{current}` (managed
+    install directory), and `{package}` (the package name read from the
+    installed `.deb`, when available).
+  - `[command] remove_cmd` (`{app}`, `{version}`),
+    `[apt] remove_cmd` (`{app}`, `{package}`, `{version}`) or
+    `[apt] remove_action` (`remove`/`purge`; built-in argv),
+    `[flatpak] remove_cmd` (`{app}`, `{app_id}`, `{remote}`, `{scope}`,
+    `{version}`), and `[docker-registry] remove_cmd` (`{app}`, `{version}`,
+    `{image}`, `{registry}`, `{repo}`).
+  - The external installer protocol's optional `uninstall` verb. The plugin is
+    asked to declare the verb again immediately before execution; a plugin that
+    does not declare it fails before any removal.
+  Provider hooks and their identity are persisted after each successful
+  installation, so they remain available after `untrack`. They use
+  `[install] timeout_secs` (default 600 s), bounded output, and report nonzero
+  exits distinctly. Configure at most one provider-level hook; combining a
+  provider `remove_cmd`/`remove_action` with `[install] uninstall_cmd` is a
+  configuration error.
+- **`--forget`** permanently removes the app configuration, database rows
+  (identity, known versions, installed state, target, ownership evidence,
+  removal record, pending marker, and history events), the app-keyed download
+  cache, validated retained snapshots, recognized staging directories, and the
+  managed source-build checkout (`state/src/<id>`, never a configured
+  `source_dir`). It does not delete the current installation unless `--managed`
+  is also selected. It cannot be undone and requires the same `--yes`
+  confirmation as other removal scopes.
+
+Scopes apply in a fixed order: provider, managed files, then local forget. A
+failed provider hook stops the operation before managed or forget removal, and
+a failure in any scope returns an error naming what completed; remaining scopes
+are not attempted. Partial failures therefore leave the earlier effects and
+their local state visible instead of claiming complete removal. The scope is
+recomputed under the app lock immediately before application; if the preview
+no longer matches, the command refuses and must be reviewed again.
 
 `verify` is the installed-file check: it re-hashes every path in the ownership
 manifest against the fingerprint recorded at install time and reports it as
@@ -972,7 +1040,7 @@ updatium self-update [--check] [--yes] [--source auto|git|binary]
 updatium build-info [--json]
 updatium unpin <id>
 updatium untrack <id> [--yes]
-updatium uninstall <id> [--yes]
+updatium uninstall <id> [--managed] [--provider] [--forget] [--yes]
 updatium verify <id>
 updatium cleanup <id> [--downloads] [--staging] [--retained] [--yes]
 updatium rollback <id> (--list | [--version <version>] --yes)
@@ -1101,7 +1169,7 @@ file name). Reference them in an app file with:
 ```toml
 [install]
 type = "external:copytool"
-timeout_secs = 120        # optional; default 600 s per install invocation
+timeout_secs = 120        # optional; default 600 s per install/uninstall invocation
 dest = "/opt/tool"        # any extra key → passed to the plugin verbatim
 ```
 
@@ -1112,9 +1180,10 @@ unknown-key rejection.
 **Contract**
 
 1. `describe` → stdout JSON
-   `{"protocol":2,"id":"<basename>","verbs":["install"]}`. The handshake
-   requires protocol ≥ 2 **and** the `install` verb **and** `id` matching the
-   filename.
+   `{"protocol":2,"id":"<basename>","verbs":["install","uninstall"]}`. The
+   handshake requires protocol ≥ 2, an `id` matching the filename, and the
+   verb being invoked (`install` or `uninstall`). `uninstall` is optional;
+   omitting it means `uninstall --provider` fails before touching anything.
 2. `install` — receives JSON on **stdin**:
 
    ```json
@@ -1138,7 +1207,41 @@ unknown-key rejection.
 
    `actions` appear verbatim in the update report and history; `exec` becomes
    the desktop-entry target when `[install.desktop]` is configured (if null,
-   a warning is recorded instead of a desktop entry).
+   a warning is recorded instead of a desktop entry). `installed` is persisted
+   in the removal record for the later `uninstall` payload; the managed scope
+   never deletes those paths.
+3. `uninstall` — runs only when the user selects `uninstall --provider`; the
+   verb declaration is rechecked immediately before execution. It receives
+   JSON on **stdin**:
+
+   ```json
+   {
+     "app": "<id>",
+     "version": "<recorded installed version or null>",
+     "config": { "...": "remaining [install] keys" },
+     "paths": {
+       "install_target": "/abs/recorded-target-or/null",
+       "current": "/abs/managed-current-or-unused",
+       "home": "<UPDATIUM_HOME or null>",
+       "installed": ["/abs/paths-previously-reported-by-install"]
+     }
+   }
+   ```
+
+   After `untrack`, the recorded plugin executable, remaining `[install]`
+   config, install target, and `installed` paths are used. A recorded plugin
+   that no longer declares the verb fails before later removal scopes.
+
+   It replies on stdout with:
+
+   ```json
+   {"actions":["removed by copytool"],"removed":["..."]}
+   ```
+
+   Actions are appended to the removal result. The call has the same timeout
+   and bounded output as command hooks; a nonzero exit or timeout is reported
+   and stops later removal scopes. The plugin must not assume extra privilege:
+   Updatium adds no `sudo` or escalation wrapper.
 
 The plugin runs with `UPDATIUM_HOME` set in its environment when updatium's
 data root was relocated (`--home`/`UPDATIUM_HOME`); under default XDG layout no

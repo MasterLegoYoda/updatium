@@ -507,6 +507,12 @@ pub struct InstallCfg {
     /// `sudo apt-get install -y --allow-downgrades {download}` (sudo prompts
     /// on the controlling terminal when needed).
     pub install_cmd: Option<Vec<String>>,
+    /// Builtin install shapes only: optional argv template for a deliberate
+    /// provider-level removal (`uninstall --provider`). Never runs implicitly
+    /// and never adds privilege escalation. Supported placeholders: `{app}`,
+    /// `{version}` (recorded installed version), `{target}` (recorded install
+    /// target), and `{current}` (managed install directory).
+    pub uninstall_cmd: Option<Vec<String>>,
     /// Remaining `[install]` keys; only populated when `kind` is
     /// [`InstallType::External`] (passed through to the plugin as its config).
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -547,6 +553,7 @@ impl<'de> serde::Deserialize<'de> for InstallCfg {
                 let mut desktop = None;
                 let mut timeout_secs = None;
                 let mut install_cmd = None;
+                let mut uninstall_cmd = None;
                 let mut extra = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -557,6 +564,7 @@ impl<'de> serde::Deserialize<'de> for InstallCfg {
                         "desktop" => desktop = map.next_value()?,
                         "timeout_secs" => timeout_secs = map.next_value()?,
                         "install_cmd" => install_cmd = map.next_value()?,
+                        "uninstall_cmd" => uninstall_cmd = map.next_value()?,
                         other => {
                             extra.insert(other.to_string(), map.next_value::<serde_json::Value>()?);
                         }
@@ -571,6 +579,7 @@ impl<'de> serde::Deserialize<'de> for InstallCfg {
                     )));
                 }
                 let mut install_cmd = install_cmd;
+                let mut uninstall_cmd = uninstall_cmd;
                 match &kind {
                     InstallType::Deb => {}
                     // Keep pass-through config for external plugins unchanged.
@@ -581,10 +590,29 @@ impl<'de> serde::Deserialize<'de> for InstallCfg {
                                 serde_json::to_value(cmd).map_err(serde::de::Error::custom)?,
                             );
                         }
+                        if let Some(cmd) = uninstall_cmd.take() {
+                            extra.insert(
+                                "uninstall_cmd".into(),
+                                serde_json::to_value(cmd).map_err(serde::de::Error::custom)?,
+                            );
+                        }
+                    }
+                    InstallType::Appimage | InstallType::Archive | InstallType::Dir => {
+                        if install_cmd.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "[install] install_cmd is only allowed with type = \"deb\"",
+                            ));
+                        }
                     }
                     _ if install_cmd.is_some() => {
                         return Err(serde::de::Error::custom(
                             "[install] install_cmd is only allowed with type = \"deb\"",
+                        ));
+                    }
+                    _ if uninstall_cmd.is_some() => {
+                        return Err(serde::de::Error::custom(
+                            "[install] uninstall_cmd is only allowed with a builtin install type \
+                             (appimage, archive, dir, deb)",
                         ));
                     }
                     _ => {}
@@ -597,6 +625,7 @@ impl<'de> serde::Deserialize<'de> for InstallCfg {
                     desktop,
                     timeout_secs,
                     install_cmd,
+                    uninstall_cmd,
                     extra,
                 })
             }
@@ -615,6 +644,7 @@ impl Default for InstallCfg {
             desktop: None,
             timeout_secs: None,
             install_cmd: None,
+            uninstall_cmd: None,
             extra: BTreeMap::new(),
         }
     }
@@ -664,6 +694,10 @@ pub struct CommandCfg {
     pub check_cmd: Vec<String>,
     #[serde(default)]
     pub apply_cmd: Option<Vec<String>>,
+    /// Optional argv template for deliberate provider-level removal
+    /// (`uninstall --provider`). Placeholders: `{app}`, `{version}`.
+    #[serde(default)]
+    pub remove_cmd: Option<Vec<String>>,
 }
 
 // --- provider = "source-build" ----------------------------------------------
@@ -715,6 +749,11 @@ pub struct DockerRegistryCfg {
     pub pull_cmd: Vec<String>,
     #[serde(default)]
     pub redeploy_cmd: Option<Vec<String>>,
+    /// Optional argv template for deliberate provider-level removal
+    /// (`uninstall --provider`). Placeholders: `{app}`, `{version}`, `{image}`,
+    /// `{registry}`, `{repo}`.
+    #[serde(default)]
+    pub remove_cmd: Option<Vec<String>>,
     #[serde(default = "d_docker_api_base")]
     pub api_base: String,
 }
@@ -725,12 +764,39 @@ fn d_docker_api_base() -> String {
 
 // --- provider = "apt" ------------------------------------------------------
 
+/// Explicit apt removal operation. Persisted with the installation so a later
+/// configuration-free removal uses the same remove-versus-purge decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AptRemoveAction {
+    Remove,
+    Purge,
+}
+
+impl AptRemoveAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Purge => "purge",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AptCfg {
     pub package: String,
     #[serde(default)]
     pub apply_cmd: Option<Vec<String>>,
+    /// Optional argv template for deliberate provider-level removal
+    /// (`uninstall --provider`). Placeholders: `{app}`, `{package}`,
+    /// `{version}`. No default command or privilege escalation is added.
+    #[serde(default)]
+    pub remove_cmd: Option<Vec<String>>,
+    /// Opt-in built-in removal using `apt-get <remove|purge> -y <package>`.
+    /// Cannot be combined with `remove_cmd`; no privilege escalation is added.
+    #[serde(default)]
+    pub remove_action: Option<AptRemoveAction>,
 }
 
 // --- provider = "flatpak" --------------------------------------------------
@@ -748,6 +814,12 @@ pub struct FlatpakCfg {
     pub branch_regex: Option<String>,
     #[serde(default)]
     pub apply_cmd: Option<Vec<String>>,
+    /// Optional argv template for deliberate provider-level removal
+    /// (`uninstall --provider`). Placeholders: `{app}`, `{app_id}`,
+    /// `{remote}`, `{version}`. No default command or privilege escalation
+    /// is added; select the system/user scope explicitly in the command.
+    #[serde(default)]
+    pub remove_cmd: Option<Vec<String>>,
 }
 
 fn d_flatpak_user() -> bool {
@@ -1032,6 +1104,58 @@ impl AppFile {
             }
         }
 
+        validate_hook(
+            &format!("{path_for_errors}: [install] uninstall_cmd"),
+            &install.uninstall_cmd,
+        )?;
+        let provider_remove = match &source_kind {
+            SourceKind::Command(c) => {
+                validate_hook(
+                    &format!("{path_for_errors}: [command] remove_cmd"),
+                    &c.remove_cmd,
+                )?;
+                c.remove_cmd.as_ref()
+            }
+            SourceKind::DockerRegistry(d) => {
+                validate_hook(
+                    &format!("{path_for_errors}: [docker-registry] remove_cmd"),
+                    &d.remove_cmd,
+                )?;
+                d.remove_cmd.as_ref()
+            }
+            SourceKind::Apt(a) => {
+                validate_hook(
+                    &format!("{path_for_errors}: [apt] remove_cmd"),
+                    &a.remove_cmd,
+                )?;
+                if a.remove_cmd.is_some() && a.remove_action.is_some() {
+                    bail!(
+                        "{path_for_errors}: configure only one apt removal operation; \
+                         remove either [apt] remove_cmd or [apt] remove_action"
+                    );
+                }
+                a.remove_cmd.as_ref()
+            }
+            SourceKind::Flatpak(f) => {
+                validate_hook(
+                    &format!("{path_for_errors}: [flatpak] remove_cmd"),
+                    &f.remove_cmd,
+                )?;
+                f.remove_cmd.as_ref()
+            }
+            SourceKind::GithubReleases(_)
+            | SourceKind::HtmlLinks(_)
+            | SourceKind::SourceBuild(_)
+            | SourceKind::External { .. } => None,
+        };
+        let apt_action = matches!(&source_kind, SourceKind::Apt(a) if a.remove_action.is_some());
+        if (provider_remove.is_some() || apt_action) && install.uninstall_cmd.is_some() {
+            bail!(
+                "{path_for_errors}: configure only one provider-level removal hook; \
+                 remove either [install] uninstall_cmd or the provider's remove_cmd/remove_action"
+            );
+        }
+
         Ok(AppFile {
             id,
             provider,
@@ -1055,6 +1179,15 @@ fn deserialize_strict<T: for<'de> Deserialize<'de>>(
     provider: &str,
 ) -> Result<T> {
     T::deserialize(v.clone()).map_err(|e| anyhow::Error::msg(format!("{file} [{provider}]: {e}")))
+}
+
+fn validate_hook(name: &str, cmd: &Option<Vec<String>>) -> Result<()> {
+    if let Some(cmd) = cmd {
+        if cmd.is_empty() || cmd[0].trim().is_empty() {
+            bail!("{name} must contain a nonempty executable");
+        }
+    }
+    Ok(())
 }
 
 /// Pop and deserialize one optional key, naming file + key on type errors.
@@ -1468,6 +1601,114 @@ mod tests {
             }
             other => panic!("wrong kind {other:?}"),
         }
+    }
+
+    #[test]
+    fn removal_hooks_parse_for_provider_and_install_shapes() {
+        let t = r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            apply_cmd = ["apt-get", "install", "-y", "{package}={version}"]
+            remove_cmd = ["apt-get", "remove", "-y", "{package}"]
+        "#;
+        let app = AppFile::parse(t, "apps.d/pkg.toml").unwrap();
+        match &app.source_kind {
+            SourceKind::Apt(cfg) => assert_eq!(
+                cfg.remove_cmd.as_ref().unwrap(),
+                &vec![
+                    "apt-get".to_string(),
+                    "remove".to_string(),
+                    "-y".to_string(),
+                    "{package}".to_string()
+                ]
+            ),
+            other => panic!("wrong kind {other:?}"),
+        }
+
+        let t = r#"
+            id = "img"
+            provider = "html-links"
+            url = "https://example.com/"
+            link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+            version_capture = '(?P<version>\d+\.\d+\.\d+)'
+            [install]
+            type = "appimage"
+            uninstall_cmd = ["sh", "-c", "rm -f \"$1\"", "sh", "{current}/app.AppImage"]
+        "#;
+        let app = AppFile::parse(t, "apps.d/img.toml").unwrap();
+        assert!(app.install.uninstall_cmd.is_some());
+    }
+
+    #[test]
+    fn apt_remove_action_is_explicit_and_exclusive() {
+        let t = r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            remove_action = "purge"
+        "#;
+        let app = AppFile::parse(t, "apps.d/pkg.toml").unwrap();
+        match &app.source_kind {
+            SourceKind::Apt(cfg) => assert_eq!(cfg.remove_action, Some(AptRemoveAction::Purge)),
+            other => panic!("wrong kind {other:?}"),
+        }
+
+        let both = r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            remove_cmd = ["apt-get", "remove", "-y", "{package}"]
+            remove_action = "remove"
+        "#;
+        let err = AppFile::parse(both, "apps.d/pkg.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only one apt removal operation"), "{err}");
+    }
+
+    #[test]
+    fn removal_hooks_reject_ambiguity_and_empty_commands() {
+        let both = r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            remove_cmd = ["apt-get", "remove", "-y", "{package}"]
+            [install]
+            type = "deb"
+            uninstall_cmd = ["dpkg", "--remove", "demo"]
+        "#;
+        let err = AppFile::parse(both, "apps.d/pkg.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only one provider-level removal hook"),
+            "{err}"
+        );
+
+        let empty = r#"
+            id = "pkg"
+            provider = "apt"
+            package = "demo"
+            remove_cmd = []
+        "#;
+        let err = AppFile::parse(empty, "apps.d/pkg.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must contain a nonempty executable"), "{err}");
+
+        let none = r#"
+            id = "pkg"
+            provider = "command"
+            check_cmd = ["true"]
+            [install]
+            type = "none"
+            uninstall_cmd = ["true"]
+        "#;
+        let err = AppFile::parse(none, "apps.d/pkg.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("uninstall_cmd is only allowed"), "{err}");
     }
 
     #[test]

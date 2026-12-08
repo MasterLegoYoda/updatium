@@ -53,6 +53,12 @@ fn temporary_name(name: &str, prefix: &str) -> bool {
     })
 }
 
+/// Directory holding this app's download cache, keyed by a digest of the id.
+pub fn download_cache_dir(home: &HomePaths, id: &str) -> PathBuf {
+    home.downloads()
+        .join(hex::encode(Sha256::digest(id.as_bytes())))
+}
+
 fn collect(
     home: &HomePaths,
     id: &str,
@@ -89,7 +95,7 @@ fn collect(
         "application '{id}' has a pending update requiring recovery"
     );
 
-    let downloads = home.downloads().join(&key);
+    let downloads = download_cache_dir(home, id);
     let download_lock = if options.downloads && checked_dir(&downloads)? {
         let file = std::fs::File::open(&downloads)?;
         file.try_lock()

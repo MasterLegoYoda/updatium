@@ -24,6 +24,7 @@ async fn command_provider_lists_versions_in_order() {
             "printf '10.5\\n9.1.0\\nv2.0\\n\\n'".into(),
         ],
         apply_cmd: None,
+        remove_cmd: None,
     };
     let p = Command;
     let rels = p
@@ -47,6 +48,7 @@ async fn command_provider_surfaces_failure() {
     let cfg = CommandCfg {
         check_cmd: vec!["bash".into(), "-c".into(), "echo boom >&2; exit 3".into()],
         apply_cmd: None,
+        remove_cmd: None,
     };
     let p = Command;
     let err = p
@@ -67,6 +69,7 @@ async fn docker_hub_flow_follows_next_pages() {
         tag_regex: None,
         pull_cmd: vec!["docker".into(), "pull".into(), "{image}:{version}".into()],
         redeploy_cmd: None,
+        remove_cmd: None,
         api_base: base.clone(),
     };
     let p = DockerRegistry;
@@ -91,6 +94,7 @@ async fn docker_ghcr_flow_token_and_link_pagination() {
         tag_regex: Some(r"^v\d".into()),
         pull_cmd: vec!["docker".into(), "pull".into(), "{image}:{version}".into()],
         redeploy_cmd: None,
+        remove_cmd: None,
         api_base: base.clone(),
     };
     let p = DockerRegistry;
