@@ -66,6 +66,7 @@ struct V2Tags {
 
 #[derive(Deserialize)]
 struct AuthToken {
+    #[serde(default, alias = "access_token")]
     token: String,
 }
 
@@ -88,6 +89,19 @@ fn extract_next_link(link_header: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// One `key="value"` (or bare `key=value`) parameter of a WWW-Authenticate
+/// Bearer challenge; values are URLs/scopes without embedded quotes/commas.
+fn bearer_param(header: &str, key: &str) -> Option<String> {
+    let rest = header.split_once(&format!("{key}="))?.1;
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        Some(quoted[..end].to_string())
+    } else {
+        let end = rest.find(',').unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    }
 }
 
 const MAX_PAGES: usize = 10;
@@ -142,12 +156,36 @@ impl Provider for DockerRegistry {
             } else {
                 format!("https://{reg}")
             };
+            // Token endpoint: fixtures serve /v2/auth. Real registries differ
+            // (Docker Hub: auth.docker.io/token; GHCR: ghcr.io/token, not
+            // auth.ghcr.io/token), so discover the realm from the registry's
+            // own WWW-Authenticate challenge and fall back to the legacy
+            // auth.<registry> guess only when no challenge is returned.
             let auth_url = if fixture_mode {
-                format!("{reg_base}/v2/auth")
+                format!("{reg_base}/v2/auth?service={reg}&scope=repository:{repo}:pull")
             } else {
-                format!("https://auth.{reg}/token")
+                let mut auth_url =
+                    format!("https://auth.{reg}/token?service={reg}&scope=repository:{repo}:pull");
+                let probe = format!("{reg_base}/v2/{repo}/tags/list");
+                if let Ok(resp) = http.get(&probe).send().await {
+                    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        if let Some(challenge) = resp
+                            .headers()
+                            .get(reqwest::header::WWW_AUTHENTICATE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(realm) = bearer_param(challenge, "realm") {
+                                let service = bearer_param(challenge, "service")
+                                    .unwrap_or_else(|| reg.clone());
+                                let scope = bearer_param(challenge, "scope")
+                                    .unwrap_or_else(|| format!("repository:{repo}:pull"));
+                                auth_url = format!("{realm}?service={service}&scope={scope}");
+                            }
+                        }
+                    }
+                }
+                auth_url
             };
-            let auth_url = format!("{auth_url}?service={reg}&scope=repository:{repo}:pull");
             let authed = http
                 .get(auth_url)
                 .send()
@@ -181,7 +219,17 @@ impl Provider for DockerRegistry {
                     serde_json::from_str(&body).with_context(|| format!("decoding {url}"))?;
                 tags.extend(page.tags);
                 match link.as_deref().and_then(extract_next_link) {
-                    Some(next) => url = next,
+                    // Registries may return a relative next link (GHCR does);
+                    // resolve it against the current page URL.
+                    Some(next) => {
+                        url = match url::Url::parse(&url)
+                            .ok()
+                            .and_then(|base| base.join(&next).ok())
+                        {
+                            Some(joined) => joined.to_string(),
+                            None => next,
+                        };
+                    }
                     None => break,
                 }
             }
@@ -240,5 +288,28 @@ mod tests {
             Some("http://x/next".to_string())
         );
         assert_eq!(extract_next_link(r#"<http://x>; rel="last""#), None);
+    }
+
+    #[test]
+    fn bearer_challenge_parsing() {
+        let h = r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:ever-jobs/ever-jobs:pull""#;
+        assert_eq!(
+            bearer_param(h, "realm").as_deref(),
+            Some("https://ghcr.io/token")
+        );
+        assert_eq!(bearer_param(h, "service").as_deref(), Some("ghcr.io"));
+        assert_eq!(
+            bearer_param(h, "scope").as_deref(),
+            Some("repository:ever-jobs/ever-jobs:pull")
+        );
+        assert_eq!(bearer_param(h, "missing"), None);
+        assert_eq!(
+            bearer_param(
+                "Bearer realm=https://auth.docker.io/token,service=registry.docker.io",
+                "realm"
+            )
+            .as_deref(),
+            Some("https://auth.docker.io/token")
+        );
     }
 }
