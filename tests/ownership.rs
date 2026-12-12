@@ -840,3 +840,139 @@ name = "Demo"
     assert!(link.is_symlink());
     assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/bin/true"));
 }
+
+fn run_cli_json(home: &Path, args: &[&str]) -> (i32, serde_json::Value) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_updatium"))
+        .arg("--home")
+        .arg(home)
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "invalid JSON ({error}): stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    (output.status.code().unwrap(), value)
+}
+
+#[test]
+fn cli_forget_requires_typed_confirmation_and_reports_json() {
+    let home = tempfile::tempdir().unwrap();
+    setup(home.path());
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    store.record_install("demo", "1.0.0", None).unwrap();
+    store.record_versions("demo", &["1.0.0".into()]).unwrap();
+    store.event("check_ok", Some("demo"), None).unwrap();
+
+    let (code, preview) = run_cli_json(home.path(), &["uninstall", "demo", "--forget"]);
+    assert_eq!(code, 0, "{preview}");
+    assert!(preview["applied"].is_null(), "{preview}");
+    assert!(preview["error"].is_null(), "{preview}");
+
+    for args in [
+        vec!["uninstall", "demo", "--forget", "--yes"],
+        vec![
+            "uninstall",
+            "demo",
+            "--forget",
+            "--yes",
+            "--confirm-forget",
+            "other",
+        ],
+    ] {
+        let (code, refused) = run_cli_json(home.path(), &args);
+        assert_eq!(code, 1, "{refused}");
+        assert!(refused["applied"].is_null(), "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("refusing to forget")),
+            "{refused}"
+        );
+        assert!(home.path().join("config/apps.d/demo.toml").exists());
+        assert!(!store.list_apps().unwrap().is_empty());
+    }
+
+    let (code, applied) = run_cli_json(
+        home.path(),
+        &[
+            "uninstall",
+            "demo",
+            "--forget",
+            "--yes",
+            "--confirm-forget",
+            "demo",
+        ],
+    );
+    assert_eq!(code, 0, "{applied}");
+    assert_eq!(applied["applied"]["scopes"], serde_json::json!(["forget"]));
+    assert!(applied["error"].is_null(), "{applied}");
+    assert!(!home.path().join("config/apps.d/demo.toml").exists());
+    assert!(store.list_apps().unwrap().is_empty());
+}
+
+#[test]
+fn cli_pending_provider_removal_reports_exit_2_then_resumes() {
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    let fail = home.path().join("fail-provider");
+    let marker = home.path().join("provider-ok");
+    std::fs::write(&fail, b"fail").unwrap();
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "html-links"
+url = "https://example.com/"
+link_regex = 'href="(?P<href>[^\"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+[install]
+type = "appimage"
+uninstall_cmd = ["sh", "-c", "if test -f {}; then echo boom >&2; exit 7; fi; printf ok > {}", "sh"]
+"#,
+            fail.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    store.record_install("demo", "1.0.0", None).unwrap();
+
+    let (code, failed) = run_cli_json(home.path(), &["uninstall", "demo", "--provider", "--yes"]);
+    assert_eq!(code, 2, "{failed}");
+    assert!(failed["applied"].is_null(), "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("did not complete")),
+        "{failed}"
+    );
+    assert_eq!(
+        failed["pending_removal"]["scopes"],
+        serde_json::json!(["provider"])
+    );
+    assert_eq!(
+        store
+            .state("demo")
+            .unwrap()
+            .unwrap()
+            .installed_version
+            .as_deref(),
+        Some("1.0.0")
+    );
+
+    std::fs::remove_file(&fail).unwrap();
+    let (code, applied) = run_cli_json(home.path(), &["uninstall", "demo", "--provider", "--yes"]);
+    assert_eq!(code, 0, "{applied}");
+    assert!(applied["error"].is_null(), "{applied}");
+    assert!(applied["pending_removal"].is_null(), "{applied}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
+}

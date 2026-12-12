@@ -918,7 +918,9 @@ bookkeeping failure is reported, inspect the files and history before retrying.
 ## Untracking, uninstalling, and cleanup
 
 These commands preview by default. Review the output, then repeat with `--yes`
-to apply. JSON output includes the preview and, when applied, the actual result.
+to apply. For `untrack` and `uninstall`, JSON output includes the preview, the
+applied result when present, any error, the pending-removal marker when present,
+and the process exit code that will be returned.
 The scope is checked again under the app lock before removal; if it changes
 within an invocation, the command refuses and must be reviewed again.
 
@@ -928,7 +930,7 @@ updatium untrack myapp --yes            # retain installation and state
 updatium uninstall myapp                # preview owned files and integration
 updatium uninstall myapp --yes          # same, applied
 updatium uninstall myapp --provider     # preview the configured removal hook only
-updatium uninstall myapp --managed --provider --forget --yes
+updatium uninstall myapp --managed --provider --forget --confirm-forget myapp --yes
 updatium verify myapp                   # re-hash recorded files; mutate nothing
 updatium cleanup myapp --downloads --staging
 updatium cleanup myapp --retained --yes # explicitly delete rollback snapshots
@@ -951,7 +953,9 @@ recorded as unmanaged and is never deleted; only Updatium's
 keeps its historical default: `--managed` only. Passing any scope flag selects
 exactly the flags given, so combine them when several effects are intended.
 JSON output includes the selected scopes, the rendered provider argv, the
-forget plan, and, after application, the actions performed.
+forget plan, and, after application, the actions performed. Managed and
+provider removal keep events/history; only an explicitly confirmed forget
+scope drops them.
 
 - **`--managed`** removes individually recorded files, binary links, and desktop
   entries only while their current fingerprints still match what Updatium
@@ -998,8 +1002,11 @@ forget plan, and, after application, the actions performed.
   cache, validated retained snapshots, recognized staging directories, and the
   managed source-build checkout (`state/src/<id>`, never a configured
   `source_dir`). It does not delete the current installation unless `--managed`
-  is also selected. It cannot be undone and requires the same `--yes`
-  confirmation as other removal scopes.
+  is also selected. It cannot be undone. Applying it requires stronger
+  confirmation than other scopes: in the CLI pass `--forget --yes` together
+  with `--confirm-forget <id>` repeating the app ID exactly, and in the TUI
+  type the app ID exactly before confirming. A missing or wrong confirmation
+  refuses before any scope runs.
 
 Scopes apply in a fixed order: provider, managed files, then local forget. A
 failed provider hook stops the operation before managed or forget removal, and
@@ -1022,7 +1029,11 @@ again. The marker clears only after every selected scope succeeds (a
 successful `--forget` deletes it with the other app rows). A provider hook
 that succeeded but whose completion could not be recorded before process death
 can be repeated on retry, so inspect non-idempotent hook effects before
-rerunning it.
+rerunning it. For `uninstall`, exit `0` means preview-only or all selected
+scopes succeeded, exit `1` is a refusal or hard error before a pending marker
+remains (including a missing/wrong forget confirmation), and exit `2` means
+the operation did not complete and a pending-removal marker remains. `untrack`
+uses the same JSON shape with exit `1` for failures.
 
 `verify` is the installed-file check: it re-hashes every path in the ownership
 manifest against the fingerprint recorded at install time and reports it as
@@ -1057,7 +1068,7 @@ updatium self-update [--check] [--yes] [--source auto|git|binary]
 updatium build-info [--json]
 updatium unpin <id>
 updatium untrack <id> [--yes]
-updatium uninstall <id> [--managed] [--provider] [--forget] [--yes]
+updatium uninstall <id> [--managed] [--provider] [--forget] [--confirm-forget <id>] [--yes]
 updatium verify <id>
 updatium cleanup <id> [--downloads] [--staging] [--retained] [--yes]
 updatium rollback <id> (--list | [--version <version>] --yes)
@@ -1092,7 +1103,7 @@ fetching, applying and recorded state; older records without the prefix continue
 to compare equal. Natural ordering does not reproduce application-specific
 version rules.
 
-TUI keys: `/` search · `f` cycle status filters · `r` refresh · `u` update the highlighted app · `U` bulk update eligible apps · `Space` toggle a mark · `s` update marked apps · `c` clear all marks · `a` approve · `j/k/arrows/pgup/pgdn` navigate · `d` app history · `e` edit config in `$EDITOR` · `n` create app · `x` delete config only · `g/G` write/remove desktop entry · `p` plugins · `F1` help · `q` quit. Destructive actions ask for confirmation; app-config deletion retains installed files, desktop entry, and database history/state.
+TUI keys: `/` search · `f` cycle status filters · `r` refresh · `u` update the highlighted app · `U` bulk update eligible apps · `Space` toggle a mark · `s` update marked apps · `c` clear all marks · `a` approve · `j/k/arrows/pgup/pgdn` navigate · `d` app history · `e` edit config in `$EDITOR` · `n` create app · `x` delete config only · `g/G` write/remove desktop entry · `m` confirm managed uninstall · `P` confirm provider uninstall · `F` forget uninstall (type the app ID exactly, then Enter) · `p` plugins · `F1` help · `q` quit. Destructive actions ask for confirmation; config-only deletion retains installed files, desktop entry, and database history/state, while managed/provider uninstall retain history unless forget is confirmed.
 
 Marks are identified by app ID and persist across searches, status filters, and refreshes; the marked count includes hidden apps. Removed apps are unmarked on refresh. `s` confirms the complete marked list in ID order (scroll with `j/k` or arrows); an empty selection does nothing, and the operation is cancelled if an app is removed or disabled before confirmation. Marked updates respect all policies, including `manual`. For eligible apt and flatpak apps, the configured `apply_cmd` determines the actual operation and may update dependencies or other packages beyond the selected apps; selection does not constrain package-manager side effects.
 

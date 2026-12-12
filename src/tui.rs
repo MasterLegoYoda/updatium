@@ -208,6 +208,10 @@ enum Cmd {
         format: crate::cli::ScaffoldFormat,
     },
     Desktop(String, bool),
+    Uninstall {
+        id: String,
+        selection: crate::engine::RemovalSelection,
+    },
 }
 
 fn interactive(home: Option<&Path>) -> Result<()> {
@@ -391,6 +395,34 @@ fn worker_loop(home: Option<PathBuf>, cmd_rx: mpsc::Receiver<Cmd>, msg_tx: mpsc:
                 );
                 let _ = msg_tx.send(UiMsg::Activity(text));
                 let _ = msg_tx.send(UiMsg::Finished);
+            }
+            Cmd::Uninstall { id, selection } => {
+                let result = runtime.block_on(async {
+                    let preview = engine.preview_uninstall_with(&id, selection)?;
+                    engine.apply_uninstall(&id, &preview).await
+                });
+                let text = match result {
+                    Ok(result) => {
+                        let scopes = result
+                            .scopes
+                            .iter()
+                            .map(|scope| match scope {
+                                crate::engine::RemovalScope::Managed => "managed",
+                                crate::engine::RemovalScope::Provider => "provider",
+                                crate::engine::RemovalScope::Forget => "forget",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!(
+                            "uninstalled {id} ({scopes}); history retained unless forget was selected"
+                        )
+                    }
+                    Err(error) => format!(
+                        "uninstall {id} failed: {error:#}; rerun the same scopes after fixing the cause"
+                    ),
+                };
+                let _ = msg_tx.send(UiMsg::Activity(text));
+                worker_refresh(&engine, &runtime, &msg_tx);
             }
             Cmd::Scaffold {
                 id,
@@ -651,8 +683,19 @@ enum Confirmation {
     BulkUpdate(Vec<String>),
     SelectedUpdate(Vec<String>),
     Approve(String),
-    DeleteConfig { id: String, path: PathBuf },
+    DeleteConfig {
+        id: String,
+        path: PathBuf,
+    },
     RemoveDesktop(String),
+    Uninstall {
+        id: String,
+        selection: crate::engine::RemovalSelection,
+    },
+    ForgetUninstall {
+        id: String,
+        typed: String,
+    },
 }
 
 struct NewAppForm {
@@ -925,6 +968,38 @@ fn drive_ui(
     }
 }
 
+enum ForgetKeyOutcome {
+    Pending,
+    Confirmed,
+    Cancelled,
+    Mismatch,
+}
+
+fn handle_forget_confirmation(ui: &mut UiState, key: KeyEvent) -> ForgetKeyOutcome {
+    let Some(Confirmation::ForgetUninstall { id, typed }) = &mut ui.confirmation else {
+        return ForgetKeyOutcome::Pending;
+    };
+    match key.code {
+        KeyCode::Enter => {
+            if typed == id {
+                ForgetKeyOutcome::Confirmed
+            } else {
+                ForgetKeyOutcome::Mismatch
+            }
+        }
+        KeyCode::Esc => ForgetKeyOutcome::Cancelled,
+        KeyCode::Backspace => {
+            typed.pop();
+            ForgetKeyOutcome::Pending
+        }
+        KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            typed.push(character);
+            ForgetKeyOutcome::Pending
+        }
+        _ => ForgetKeyOutcome::Pending,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_key(
     key: KeyEvent,
@@ -934,6 +1009,24 @@ fn handle_key(
     tx: &mpsc::Sender<Cmd>,
     terminal: &mut ratatui::Terminal<CrosstermBackend<std::io::Stdout>>,
 ) -> Result<bool> {
+    if matches!(ui.confirmation, Some(Confirmation::ForgetUninstall { .. })) {
+        match handle_forget_confirmation(ui, key) {
+            ForgetKeyOutcome::Confirmed => confirm_action(ui, home, tx)?,
+            ForgetKeyOutcome::Cancelled => {
+                ui.confirmation = None;
+                ui.confirmation_scroll = 0;
+            }
+            ForgetKeyOutcome::Mismatch => {
+                ui.push_activity(
+                    "forget confirmation cancelled: typed app ID does not match".into(),
+                );
+                ui.confirmation = None;
+                ui.confirmation_scroll = 0;
+            }
+            ForgetKeyOutcome::Pending => {}
+        }
+        return Ok(false);
+    }
     if ui.confirmation.is_some() {
         match key.code {
             KeyCode::Char('y') => confirm_action(ui, home, tx)?,
@@ -1108,6 +1201,30 @@ fn handle_key(
                 ui.confirmation = Some(Confirmation::RemoveDesktop(id));
             }
         }
+        KeyCode::Char('m') => {
+            if let Some(id) = ui.selected_id(visible) {
+                ui.confirmation = Some(Confirmation::Uninstall {
+                    id,
+                    selection: crate::engine::RemovalSelection::new(true, false, false),
+                });
+            }
+        }
+        KeyCode::Char('P') => {
+            if let Some(id) = ui.selected_id(visible) {
+                ui.confirmation = Some(Confirmation::Uninstall {
+                    id,
+                    selection: crate::engine::RemovalSelection::new(false, true, false),
+                });
+            }
+        }
+        KeyCode::Char('F') => {
+            if let Some(id) = ui.selected_id(visible) {
+                ui.confirmation = Some(Confirmation::ForgetUninstall {
+                    id,
+                    typed: String::new(),
+                });
+            }
+        }
         KeyCode::Char('p') => {
             ui.screen = Screen::Plugins;
             send_command(ui, tx, Cmd::Plugins);
@@ -1249,6 +1366,17 @@ fn confirm_action(ui: &mut UiState, home: Option<&Path>, tx: &mpsc::Sender<Cmd>)
             }
         }
         Confirmation::RemoveDesktop(id) => send_command(ui, tx, Cmd::Desktop(id, true)),
+        Confirmation::Uninstall { id, selection } => {
+            send_command(ui, tx, Cmd::Uninstall { id, selection })
+        }
+        Confirmation::ForgetUninstall { id, .. } => send_command(
+            ui,
+            tx,
+            Cmd::Uninstall {
+                id,
+                selection: crate::engine::RemovalSelection::new(false, false, true),
+            },
+        ),
     }
     Ok(())
 }
@@ -1601,13 +1729,16 @@ fn draw_help(f: &mut Frame, area: Rect) {
             "a: confirm approval; e: edit config in $EDITOR; n: new app form; x: delete config only",
         ),
         Line::from("g: write desktop entry; G: confirm desktop-entry removal; p: plugin catalog"),
+        Line::from(
+            "m: confirm managed uninstall; P: confirm provider uninstall; F: type app ID to confirm forget",
+        ),
         Line::from("F1: help; q or Ctrl-C: quit; confirmations use y, n, or Esc"),
         Line::from("Search: printable characters, Backspace, Enter applies, Esc cancels"),
         Line::from(
             "New app: Tab selects field, arrows cycle provider/format, Enter creates and opens editor",
         ),
         Line::from(
-            "App removal retains installed files, desktop entries, and database history/state",
+            "x deletes config only; m/P uninstall selected effects; F forget drops local state and history",
         ),
     ];
     f.render_widget(
@@ -1779,6 +1910,42 @@ fn draw_confirmation(f: &mut Frame, confirmation: &Confirmation, scroll: u16) {
             Line::from("Only the app's desktop entry will be removed."),
             Line::from("[y] remove   [n/Esc] cancel"),
         ],
+        Confirmation::Uninstall { id, selection } => {
+            let (title, detail) = if selection.provider {
+                (
+                    "Confirm provider uninstall",
+                    "Runs the explicitly configured provider/installer removal hook only. Managed files, configuration, and history are retained.",
+                )
+            } else {
+                (
+                    "Confirm managed uninstall",
+                    "Removes only fingerprint-proven managed files, binary links, and desktop entries. Provider effects, configuration, caches, snapshots, and history are retained.",
+                )
+            };
+            vec![
+                Line::styled(
+                    title,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(format!("app: {id}")),
+                Line::from(detail),
+                Line::from("[y] uninstall   [n/Esc] cancel"),
+            ]
+        }
+        Confirmation::ForgetUninstall { id, typed } => vec![
+            Line::styled(
+                "Confirm irreversible forget uninstall",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            Line::from(format!("app: {id}")),
+            Line::from(
+                "This drops configuration, known versions, ownership evidence, retained snapshots, caches, and history. It does not delete the current installation unless managed uninstall is run separately.",
+            ),
+            Line::from(format!("Type the app ID exactly, then Enter: {typed}")),
+            Line::from("[Enter] forget   [Esc] cancel"),
+        ],
     };
     let height =
         (lines.len().saturating_add(2).min(usize::from(u16::MAX)) as u16).min(f.area().height);
@@ -1934,6 +2101,76 @@ mod tests {
         ui.toggle_mark(&ui.visible());
         ui.confirm_marked_update();
         assert!(ui.confirmation.is_none());
+    }
+
+    #[test]
+    fn forget_confirmation_requires_exact_typed_id() {
+        let mut ui = UiState::default();
+        ui.confirmation = Some(Confirmation::ForgetUninstall {
+            id: "demo".into(),
+            typed: String::new(),
+        });
+        for character in "demo".chars() {
+            assert!(matches!(
+                handle_forget_confirmation(
+                    &mut ui,
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)
+                ),
+                ForgetKeyOutcome::Pending
+            ));
+        }
+        assert!(matches!(
+            handle_forget_confirmation(&mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ForgetKeyOutcome::Confirmed
+        ));
+        let (tx, rx) = mpsc::channel();
+        confirm_action(&mut ui, None, &tx).unwrap();
+        match rx.try_recv().unwrap() {
+            Cmd::Uninstall { id, selection } => {
+                assert_eq!(id, "demo");
+                assert_eq!(
+                    selection,
+                    crate::engine::RemovalSelection::new(false, false, true)
+                );
+            }
+            _ => panic!("expected forget uninstall command"),
+        }
+
+        let mut ui = UiState::default();
+        ui.confirmation = Some(Confirmation::ForgetUninstall {
+            id: "demo".into(),
+            typed: "de".into(),
+        });
+        assert!(matches!(
+            handle_forget_confirmation(&mut ui, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            ForgetKeyOutcome::Mismatch
+        ));
+    }
+
+    #[test]
+    fn uninstall_confirmations_send_selected_scopes() {
+        for selection in [
+            crate::engine::RemovalSelection::new(true, false, false),
+            crate::engine::RemovalSelection::new(false, true, false),
+        ] {
+            let mut ui = UiState::default();
+            ui.confirmation = Some(Confirmation::Uninstall {
+                id: "demo".into(),
+                selection,
+            });
+            let (tx, rx) = mpsc::channel();
+            confirm_action(&mut ui, None, &tx).unwrap();
+            match rx.try_recv().unwrap() {
+                Cmd::Uninstall {
+                    id,
+                    selection: sent,
+                } => {
+                    assert_eq!(id, "demo");
+                    assert_eq!(sent, selection);
+                }
+                _ => panic!("expected uninstall command"),
+            }
+        }
     }
 
     #[test]
