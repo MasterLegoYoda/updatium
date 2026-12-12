@@ -102,7 +102,7 @@ ownership checks rather than adding a second removal pipeline.
 - [x] Ensure every new removal path preserves the existing ownership-proof integration cleanup for desktop entries and binary links, including entries created during installation and through the desktop command; still refuse foreign, legacy, or fingerprint-mismatched targets and do not delete unowned parent directories.
 - [x] Preserve auditability and make irreversibility explicit: keep events/history by default, and require stronger confirmation before local-forget drops configuration, known versions, ownership evidence, or retained rollback snapshots.
 - [x] Expose the workflow in CLI and TUI with JSON output and meaningful exit statuses; distinguish uninstall from untrack, cleanup, and rollback in help, previews, and the README. Recheck preview and applied scope under lock as the existing removal contract requires.
-- [ ] Add isolated coverage for every install/provider shape, absent or malformed ownership manifests, modified/foreign files and links, missing configuration, pending or concurrent updates, hook failure/timeout/nonzero exit, interrupted and repeated removal, partial state clearing, JSON output, and TUI confirmation. Prove unselected scopes remain untouched.
+- [x] Add isolated coverage for every install/provider shape, absent or malformed ownership manifests, modified/foreign files and links, missing configuration, pending or concurrent updates, hook failure/timeout/nonzero exit, interrupted and repeated removal, partial state clearing, JSON output, and TUI confirmation. Prove unselected scopes remain untouched.
 
 Implemented so far: `uninstall` accepts `--managed`, `--provider`, and
 `--forget`; an empty scope selection keeps the historical managed-only default.
@@ -138,8 +138,12 @@ the unrendered explicit provider hook so managed/forget/provider removal can
 run after `untrack`; configured `source_dir` checkouts stay unmanaged, while
 `--forget` removes the managed `state/src/<id>` checkout. Legacy installs with
 no record keep managed/forget availability but refuse provider removal after
-configuration loss. Still open above: the broader isolation matrix for every
-install/provider shape and failure mode.
+configuration loss. Isolated coverage spans the install/provider shapes and
+recorded identities, absent/malformed manifests, modified/foreign/legacy
+targets, configuration-free removal, pending updates and pending-removal
+interlocks, hook nonzero/timeout failures, interrupted or repeated removal,
+partial state clearing, CLI JSON/exit statuses, TUI confirmations/status, and
+proof that unselected scopes remain untouched.
 
 **Success:** a user can remove an app's managed installation and, where the
 provider exposes a supported removal operation, its package-manager or plugin

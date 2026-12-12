@@ -976,3 +976,259 @@ uninstall_cmd = ["sh", "-c", "if test -f {}; then echo boom >&2; exit 7; fi; pri
     assert!(applied["pending_removal"].is_null(), "{applied}");
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
 }
+
+#[tokio::test]
+async fn malformed_ownership_manifest_is_refused_without_deletion() {
+    let home = tempfile::tempdir().unwrap();
+    setup(home.path());
+    let root = home.path().join("state/installs/demo/current");
+    std::fs::create_dir_all(&root).unwrap();
+    let managed = root.join("managed");
+    std::fs::write(&managed, b"owned").unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&root, true)))
+        .unwrap();
+    rusqlite::Connection::open(home.path().join("state/state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', '{not json')",
+            [],
+        )
+        .unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let error = engine.preview_uninstall("demo").unwrap_err().to_string();
+    assert!(error.contains("invalid ownership manifest"), "{error}");
+    assert!(managed.exists());
+    assert_eq!(
+        store
+            .state("demo")
+            .unwrap()
+            .unwrap()
+            .installed_version
+            .as_deref(),
+        Some("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn provider_hook_timeout_leaves_pending_marker_and_state() {
+    use updatium::engine::{RemovalScope, RemovalSelection};
+
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(
+        apps.join("demo.toml"),
+        r#"
+id = "demo"
+provider = "html-links"
+url = "https://example.com/"
+link_regex = 'href="(?P<href>[^\"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+[install]
+type = "appimage"
+timeout_secs = 1
+uninstall_cmd = ["sh", "-c", "sleep 3"]
+"#,
+    )
+    .unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    store.record_install("demo", "1.0.0", None).unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let preview = engine
+        .preview_uninstall_with("demo", RemovalSelection::new(false, true, false))
+        .unwrap();
+    let error = engine.apply_uninstall("demo", &preview).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("timed out"), "{message}");
+    let marker = engine
+        .pending_removal("demo")
+        .unwrap()
+        .expect("pending removal marker");
+    assert_eq!(marker.scopes, vec![RemovalScope::Provider]);
+    assert_eq!(marker.remaining(), vec![RemovalScope::Provider]);
+    assert_eq!(
+        store
+            .state("demo")
+            .unwrap()
+            .unwrap()
+            .installed_version
+            .as_deref(),
+        Some("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn legacy_config_free_provider_is_refused_but_managed_and_forget_work() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    setup(home.path());
+    let root = home.path().join("state/installs/demo/current");
+    std::fs::create_dir_all(&root).unwrap();
+    let managed = root.join("managed");
+    std::fs::write(&managed, b"owned").unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    // Deliberately use the legacy record_install wrapper: no removal record.
+    store
+        .record_install("demo", "1.0.0", Some((&root, true)))
+        .unwrap();
+    let mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o7777;
+    let fingerprint = format!("file:{mode:o}:{}", hex::encode(Sha256::digest(b"owned")));
+    let manifest = serde_json::json!([
+        {"path": managed, "fingerprint": fingerprint, "installation": true}
+    ]);
+    rusqlite::Connection::open(home.path().join("state/state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', ?1)",
+            [manifest.to_string()],
+        )
+        .unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let untrack = engine.preview_untrack("demo").unwrap();
+    engine.apply_untrack("demo", &untrack).unwrap();
+    assert!(!home.path().join("config/apps.d/demo.toml").exists());
+
+    let error = engine
+        .preview_uninstall_with(
+            "demo",
+            updatium::engine::RemovalSelection::new(false, true, false),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no persisted removal record"), "{error}");
+
+    let managed_preview = engine.preview_uninstall("demo").unwrap();
+    assert!(
+        managed_preview
+            .removable
+            .iter()
+            .any(|path| path == &managed.display().to_string())
+    );
+    engine
+        .apply_uninstall("demo", &managed_preview)
+        .await
+        .unwrap();
+    assert!(!managed.exists());
+
+    // Repeated managed removal after success is a harmless no-op preview/apply.
+    let repeated = engine.preview_uninstall("demo").unwrap();
+    assert!(repeated.removable.is_empty(), "{repeated:?}");
+    engine.apply_uninstall("demo", &repeated).await.unwrap();
+
+    let forget = engine
+        .preview_uninstall_with(
+            "demo",
+            updatium::engine::RemovalSelection::new(false, false, true),
+        )
+        .unwrap();
+    assert!(forget.forget.is_some(), "{forget:?}");
+    engine.apply_uninstall("demo", &forget).await.unwrap();
+    assert!(store.list_apps().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unselected_removal_scopes_remain_untouched() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use updatium::engine::RemovalSelection;
+
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    let count = home.path().join("provider-count");
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "command"
+check_cmd = ["sh", "-c", "printf '1.0.0\n'"]
+apply_cmd = ["true"]
+remove_cmd = ["sh", "-c", "printf x >> {}", "sh", "{{{{app}}}}"]
+[install]
+type = "none"
+"#,
+            count.display()
+        ),
+    )
+    .unwrap();
+    let cache_key = hex::encode(Sha256::digest(b"demo"));
+    let cache = home
+        .path()
+        .join("cache/downloads")
+        .join(cache_key)
+        .join("blob");
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"cached").unwrap();
+
+    let root = home.path().join("state/installs/demo/current");
+    std::fs::create_dir_all(&root).unwrap();
+    let managed = root.join("managed");
+    std::fs::write(&managed, b"owned").unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "command", true)]).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&root, true)))
+        .unwrap();
+    store.record_versions("demo", &["1.0.0".into()]).unwrap();
+    let mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o7777;
+    let fingerprint = format!("file:{mode:o}:{}", hex::encode(Sha256::digest(b"owned")));
+    let manifest = serde_json::json!([
+        {"path": managed, "fingerprint": fingerprint, "installation": true}
+    ]);
+    rusqlite::Connection::open(home.path().join("state/state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', ?1)",
+            [manifest.to_string()],
+        )
+        .unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let config = apps.join("demo.toml");
+
+    // Managed only: provider hook, configuration, cache, and history remain.
+    let managed_preview = engine.preview_uninstall("demo").unwrap();
+    engine
+        .apply_uninstall("demo", &managed_preview)
+        .await
+        .unwrap();
+    assert!(!managed.exists());
+    assert!(!count.exists());
+    assert!(config.exists() && cache.exists());
+    assert!(!store.events(Some("demo"), 20).unwrap().is_empty());
+    assert!(store.state("demo").unwrap().is_some());
+
+    // Provider only: forget artifacts remain.
+    let provider_preview = engine
+        .preview_uninstall_with("demo", RemovalSelection::new(false, true, false))
+        .unwrap();
+    engine
+        .apply_uninstall("demo", &provider_preview)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    assert!(config.exists() && cache.exists());
+    assert!(!store.events(Some("demo"), 20).unwrap().is_empty());
+
+    // Forget only: local state finally goes.
+    let forget_preview = engine
+        .preview_uninstall_with("demo", RemovalSelection::new(false, false, true))
+        .unwrap();
+    engine
+        .apply_uninstall("demo", &forget_preview)
+        .await
+        .unwrap();
+    assert!(!config.exists() && !cache.exists());
+    assert!(store.list_apps().unwrap().is_empty());
+}

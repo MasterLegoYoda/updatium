@@ -2173,6 +2173,44 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn frame_rows_report_pending_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let apps = home.path().join("config/apps.d");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("demo.toml"),
+            r#"
+id = "demo"
+provider = "command"
+check_cmd = ["true"]
+apply_cmd = ["true"]
+[install]
+type = "none"
+"#,
+        )
+        .unwrap();
+        let store = crate::store::Store::open(&home.path().join("state/state.db")).unwrap();
+        store.sync_apps(&[("demo", "command", true)]).unwrap();
+        store
+            .set_pending_removal(
+                "demo",
+                Some(
+                    r#"{"format":1,"started_at":"2026-01-01T00:00:00Z","scopes":["provider"],"completed":[],"detail":"provider removal failed"}"#,
+                ),
+            )
+            .unwrap();
+
+        let engine = Engine::new(Some(home.path())).unwrap();
+        let rows = frame_rows(&engine).await;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            matches!(&rows[0].status, Status::Error(message) if message.contains("removal pending")),
+            "{:?}",
+            rows[0].status
+        );
+    }
+
     #[test]
     fn config_path_requires_one_supported_file() {
         let dir = tempfile::tempdir().unwrap();
