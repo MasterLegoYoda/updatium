@@ -79,6 +79,8 @@ fn utf8_len(b: u8) -> usize {
 pub struct RunOut {
     /// true when the process exited with code 0
     pub status: bool,
+    /// Exit code when the child exited normally; None when it was signalled.
+    pub code: Option<i32>,
     /// last 200 lines of stdout (empty when capture=false)
     pub stdout_tail: String,
     /// last 200 lines of stderr (empty when capture=false)
@@ -187,6 +189,111 @@ pub async fn run_probe(cmd: &[String]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+/// Execute with bounded stdout/stderr capture. Each stream retains at most
+/// `max_bytes` (the latest bytes), so a noisy command cannot grow memory
+/// without bound. Deadline and direct-child termination semantics match
+/// [`run`]. Used for optional removal hooks and plugin uninstall output.
+pub async fn run_bounded(
+    cmd: &[String],
+    timeout: Duration,
+    max_bytes: usize,
+    stdin_bytes: Option<&[u8]>,
+    env: &[(&str, &str)],
+    proxy: Option<&str>,
+) -> Result<RunOut> {
+    if cmd.is_empty() {
+        bail!("refusing to execute empty command");
+    }
+    if max_bytes == 0 {
+        bail!("output limit must be greater than zero");
+    }
+    let expanded = expand_argv(cmd);
+    let mut command = tokio::process::Command::new(&expanded[0]);
+    command.args(&expanded[1..]);
+    command.kill_on_drop(true);
+    command.stdin(if stdin_bytes.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    });
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    configure_proxy(&mut command, proxy);
+
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("spawning {}", expanded[0]))?;
+
+    async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+        mut pipe: R,
+        limit: usize,
+        name: &str,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut tail = Vec::with_capacity(limit.min(8192));
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = pipe
+                .read(&mut chunk)
+                .await
+                .with_context(|| format!("reading {name}"))?;
+            if n == 0 {
+                return Ok(tail);
+            }
+            tail.extend_from_slice(&chunk[..n]);
+            if tail.len() > limit {
+                let excess = tail.len() - limit;
+                tail.drain(..excess);
+            }
+        }
+    }
+
+    let stdin_data: Option<Vec<u8>> = stdin_bytes.map(|b| b.to_vec());
+    let wait_fut = async {
+        if let Some(data) = &stdin_data {
+            if let Some(mut pipe) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let write_all = async move {
+                    pipe.write_all(data).await?;
+                    pipe.shutdown().await
+                };
+                let _ = write_all.await;
+            }
+        }
+        let mut stdout_pipe = child.stdout.take().context("stdout pipe missing")?;
+        let mut stderr_pipe = child.stderr.take().context("stderr pipe missing")?;
+        let (r1, r2, r3) = tokio::join!(
+            read_bounded(&mut stdout_pipe, max_bytes, "stdout"),
+            read_bounded(&mut stderr_pipe, max_bytes, "stderr"),
+            child.wait()
+        );
+        let stdout = r1?;
+        let stderr = r2?;
+        let status = r3.context("waiting for process")?;
+        Ok(RunOut {
+            status: status.success(),
+            code: status.code(),
+            stdout_tail: tail_n(&String::from_utf8_lossy(&stdout), TAIL_LINES),
+            stderr_tail: tail_n(&String::from_utf8_lossy(&stderr), TAIL_LINES),
+        })
+    };
+
+    match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(res) => res,
+        Err(_) => {
+            terminate_and_reap(&mut child).await;
+            bail!(
+                "command timed out after {:?} and termination was requested: {}",
+                timeout,
+                expanded.join(" ")
+            )
+        }
+    }
 }
 
 /// Execute `cmd` directly (argv vector, NEVER through a shell).
@@ -463,6 +570,7 @@ async fn run_impl_proxy(
             };
             Ok(RunOut {
                 status: status.success(),
+                code: status.code(),
                 stdout_tail,
                 stderr_tail,
             })
@@ -470,6 +578,7 @@ async fn run_impl_proxy(
             let status = child.wait().await.context("waiting for process")?;
             Ok(RunOut {
                 status: status.success(),
+                code: status.code(),
                 stdout_tail: String::new(),
                 stderr_tail: String::new(),
             })
@@ -669,6 +778,22 @@ mod tests {
             !side_effect.exists(),
             "cancelled child executed its delayed side effect"
         );
+    }
+
+    #[tokio::test]
+    async fn run_bounded_caps_capture_and_reports_exit_code() {
+        let cmd = vec![
+            "bash".to_string(),
+            "-c".to_string(),
+            "head -c 200000 /dev/zero | tr '\\0' a; echo; echo err >&2; exit 3".to_string(),
+        ];
+        let out = run_bounded(&cmd, Duration::from_secs(10), 1024, None, &[], None)
+            .await
+            .unwrap();
+        assert!(!out.status);
+        assert_eq!(out.code, Some(3));
+        assert!(out.stdout_tail.len() <= 1024, "{}", out.stdout_tail.len());
+        assert_eq!(out.stderr_tail, "err");
     }
 
     #[tokio::test]

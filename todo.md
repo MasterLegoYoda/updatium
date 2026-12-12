@@ -94,15 +94,56 @@ the app configuration to still exist, and has no TUI action. Extend that command
 into a complete, provider-aware removal workflow; keep the existing preview and
 ownership checks rather than adding a second removal pipeline.
 
-- [ ] Define explicit removal scopes: managed files and integration, provider-level uninstall, and optional local-forget (configuration, database rows, caches, retained snapshots, history). Require an explicit selection for each scope; never infer provider removal from configuration alone.
-- [ ] Add an optional removal hook per install/provider shape (for example `uninstall_cmd`/`remove_cmd`) with argument substitution, rendered argv in the preview, timeout and output bounds, nonzero-exit reporting, and no implicit privilege escalation. Extend the external-installer protocol with an `uninstall` verb declared in `describe`.
-- [ ] Make removal work without `apps.d` configuration, for example after `untrack`, by relying on persisted ownership and install-target data. Alternatively, fold untrack and uninstall into one reviewed operation; do not require restoring configuration merely to uninstall.
-- [ ] Record enough provider identity for each shape to support removal: apt package name and remove-versus-purge choice, Flatpak refs and system/user scope, the `.deb` package identity (currently not recorded), AppImage path, managed archive/dir tree, external install directory, and source-build checkout. Preserve adopted, external, or unknown installations unless an explicit supported hook claims them.
-- [ ] Before any destructive provider command, define and persist a pending-removal marker under the same app lock used by updates. Interlock with pending updates, approvals, rollback, and active TUI sessions; on partial failure keep installed state and ownership evidence, report exactly what remains, and make retries idempotent.
-- [ ] Ensure every new removal path preserves the existing ownership-proof integration cleanup for desktop entries and binary links, including entries created during installation and through the desktop command; still refuse foreign, legacy, or fingerprint-mismatched targets and do not delete unowned parent directories.
-- [ ] Preserve auditability and make irreversibility explicit: keep events/history by default, and require stronger confirmation before local-forget drops configuration, known versions, ownership evidence, or retained rollback snapshots.
-- [ ] Expose the workflow in CLI and TUI with JSON output and meaningful exit statuses; distinguish uninstall from untrack, cleanup, and rollback in help, previews, and the README. Recheck preview and applied scope under lock as the existing removal contract requires.
-- [ ] Add isolated coverage for every install/provider shape, absent or malformed ownership manifests, modified/foreign files and links, missing configuration, pending or concurrent updates, hook failure/timeout/nonzero exit, interrupted and repeated removal, partial state clearing, JSON output, and TUI confirmation. Prove unselected scopes remain untouched.
+- [x] Define explicit removal scopes: managed files and integration, provider-level uninstall, and optional local-forget (configuration, database rows, caches, retained snapshots, history). Require an explicit selection for each scope; never infer provider removal from configuration alone.
+- [x] Add an optional removal hook per install/provider shape (for example `uninstall_cmd`/`remove_cmd`) with argument substitution, rendered argv in the preview, timeout and output bounds, nonzero-exit reporting, and no implicit privilege escalation. Extend the external-installer protocol with an `uninstall` verb declared in `describe`.
+- [x] Make removal work without `apps.d` configuration, for example after `untrack`, by relying on persisted ownership and install-target data. Alternatively, fold untrack and uninstall into one reviewed operation; do not require restoring configuration merely to uninstall.
+- [x] Record enough provider identity for each shape to support removal: apt package name and remove-versus-purge choice, Flatpak refs and system/user scope, the `.deb` package identity (currently not recorded), AppImage path, managed archive/dir tree, external install directory, and source-build checkout. Preserve adopted, external, or unknown installations unless an explicit supported hook claims them.
+- [x] Before any destructive provider command, define and persist a pending-removal marker under the same app lock used by updates. Interlock with pending updates, approvals, rollback, and active TUI sessions; on partial failure keep installed state and ownership evidence, report exactly what remains, and make retries idempotent.
+- [x] Ensure every new removal path preserves the existing ownership-proof integration cleanup for desktop entries and binary links, including entries created during installation and through the desktop command; still refuse foreign, legacy, or fingerprint-mismatched targets and do not delete unowned parent directories.
+- [x] Preserve auditability and make irreversibility explicit: keep events/history by default, and require stronger confirmation before local-forget drops configuration, known versions, ownership evidence, or retained rollback snapshots.
+- [x] Expose the workflow in CLI and TUI with JSON output and meaningful exit statuses; distinguish uninstall from untrack, cleanup, and rollback in help, previews, and the README. Recheck preview and applied scope under lock as the existing removal contract requires.
+- [x] Add isolated coverage for every install/provider shape, absent or malformed ownership manifests, modified/foreign files and links, missing configuration, pending or concurrent updates, hook failure/timeout/nonzero exit, interrupted and repeated removal, partial state clearing, JSON output, and TUI confirmation. Prove unselected scopes remain untouched.
+
+Implemented so far: `uninstall` accepts `--managed`, `--provider`, and
+`--forget`; an empty scope selection keeps the historical managed-only default.
+Provider removal is never inferred and requires the explicit scope. Builtin
+install shapes use `[install] uninstall_cmd`; `command`, `apt`, `flatpak`, and
+`docker-registry` accept `remove_cmd`; external installers declare the
+`uninstall` verb in `describe`. Hooks render their argv in the preview, run as
+direct argv with the configured timeout (default 600 s) and bounded output, and
+report nonzero exits. `--forget` removes configuration, database rows, the
+app-keyed download cache, validated retained snapshots, recognized staging, and
+history after the managed/provider scopes succeed. Applying `--forget` also
+requires repeating the app ID (`--confirm-forget <id>` in the CLI, typed-ID
+confirmation in the TUI); managed/provider removal keeps events/history by
+default. Untrack/uninstall JSON reports preview/applied/error/pending marker
+and exit status (0 success or preview, 1 refusal/hard error, 2 incomplete
+uninstall with a pending marker). The TUI exposes managed (`m`), provider
+(`P`), and typed forget (`F`) uninstall confirmations, distinct from config-only
+deletion (`x`). Scope is recomputed under
+the app lock before application. Before the first destructive scope, a
+pending-removal marker records selected/completed scopes under that app lock;
+partial failures retain installed state and ownership evidence, report what
+remains, and block updates, approvals, rollback, untrack, and desktop changes
+until the same scopes are rerun and completed scopes are skipped. Managed
+cleanup still uses fingerprint proof for installation files, binary links,
+and desktop entries created at install time or through the desktop command.
+Successful installs also persist a removal
+record with the install shape and provider identity: apt package and
+remove/purge choice, Flatpak refs and user/system scope, `.deb` package name
+(read with `dpkg-deb`), AppImage path, managed archive/dir tree, external
+plugin plus its claimed paths, the source-build checkout, and the installed
+version. The record keeps
+the unrendered explicit provider hook so managed/forget/provider removal can
+run after `untrack`; configured `source_dir` checkouts stay unmanaged, while
+`--forget` removes the managed `state/src/<id>` checkout. Legacy installs with
+no record keep managed/forget availability but refuse provider removal after
+configuration loss. Isolated coverage spans the install/provider shapes and
+recorded identities, absent/malformed manifests, modified/foreign/legacy
+targets, configuration-free removal, pending updates and pending-removal
+interlocks, hook nonzero/timeout failures, interrupted or repeated removal,
+partial state clearing, CLI JSON/exit statuses, TUI confirmations/status, and
+proof that unselected scopes remain untouched.
 
 **Success:** a user can remove an app's managed installation and, where the
 provider exposes a supported removal operation, its package-manager or plugin

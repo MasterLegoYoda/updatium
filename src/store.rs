@@ -17,6 +17,9 @@ pub const EVENT_KINDS: &[&str] = &[
     "install_started",
     "install_ok",
     "rollback_ok",
+    "removal_started",
+    "removal_failed",
+    "removal_completed",
     "integration_failed",
     "install_failed",
     "applied",
@@ -38,10 +41,14 @@ CREATE TABLE IF NOT EXISTS app_state(
   script_hash TEXT, last_check TEXT, last_error TEXT);
 CREATE TABLE IF NOT EXISTS pending_updates(
   app_id TEXT PRIMARY KEY REFERENCES apps(id), version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_removals(
+  app_id TEXT PRIMARY KEY REFERENCES apps(id), marker TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS install_targets(
   app_id TEXT PRIMARY KEY REFERENCES apps(id), path BLOB NOT NULL, is_dir INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ownership_manifests(
   app_id TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS removal_records(
+  app_id TEXT PRIMARY KEY REFERENCES apps(id), record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
   app_id TEXT, kind TEXT NOT NULL, detail TEXT);
@@ -229,6 +236,18 @@ impl Store {
         version: &str,
         target: Option<(&Path, bool)>,
     ) -> Result<()> {
+        self.record_install_with_removal(app, version, target, None)
+    }
+
+    /// Record installation state and, when provided, the removal identity used
+    /// after the app configuration is removed.
+    pub fn record_install_with_removal(
+        &self,
+        app: &str,
+        version: &str,
+        target: Option<(&Path, bool)>,
+        removal_record: Option<&str>,
+    ) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_state(app_id, installed_version, installed_at) VALUES(?1, ?2, ?3)
@@ -236,6 +255,13 @@ impl Store {
                                                installed_at=excluded.installed_at",
             (app, version, now()),
         )?;
+        if let Some(record) = removal_record {
+            tx.execute(
+                "INSERT INTO removal_records(app_id, record) VALUES(?1, ?2)
+                 ON CONFLICT(app_id) DO UPDATE SET record=excluded.record",
+                (app, record),
+            )?;
+        }
         if let Some((path, is_dir)) = target {
             use std::os::unix::ffi::OsStrExt;
             tx.execute(
@@ -272,6 +298,51 @@ impl Store {
             .optional()
             .map_err(Into::into)
     }
+    pub fn removal_record(&self, app: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT record FROM removal_records WHERE app_id=?1",
+                [app],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_removal_record(&self, app: &str, record: Option<&str>) -> Result<()> {
+        match record {
+            Some(record) => {
+                self.conn.execute(
+                    "INSERT INTO removal_records(app_id, record) VALUES(?1, ?2)
+                     ON CONFLICT(app_id) DO UPDATE SET record=excluded.record",
+                    (app, record),
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM removal_records WHERE app_id=?1", [app])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this id has any persisted local record, even without an
+    /// `apps.d` configuration.
+    pub fn has_local_state(&self, app: &str) -> Result<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM apps WHERE id=?1)
+                     OR EXISTS(SELECT 1 FROM app_state WHERE app_id=?1)
+                     OR EXISTS(SELECT 1 FROM install_targets WHERE app_id=?1)
+                     OR EXISTS(SELECT 1 FROM ownership_manifests WHERE app_id=?1)
+                     OR EXISTS(SELECT 1 FROM removal_records WHERE app_id=?1)
+                     OR EXISTS(SELECT 1 FROM pending_removals WHERE app_id=?1)",
+                [app],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
     pub(crate) fn ownership_manifest(&self, app: &str) -> Result<Option<String>> {
         self.conn
             .query_row(
@@ -293,6 +364,9 @@ impl Store {
         Ok(())
     }
 
+    /// Clear installed state, target, and ownership evidence. The removal
+    /// identity record is retained so provider removal still works after
+    /// managed cleanup; only `forget_app` removes it.
     pub(crate) fn clear_installed(&self, app: &str) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -301,6 +375,28 @@ impl Store {
         )?;
         tx.execute("DELETE FROM install_targets WHERE app_id=?1", [app])?;
         tx.execute("DELETE FROM ownership_manifests WHERE app_id=?1", [app])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Permanently forget every local row for an app: identity, known versions,
+    /// installed state, target, ownership evidence, pending marker, and events.
+    /// Callers must hold the app lock and have already refused pending updates.
+    pub fn forget_app(&self, app: &str) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for sql in [
+            "DELETE FROM events WHERE app_id=?1",
+            "DELETE FROM known_versions WHERE app_id=?1",
+            "DELETE FROM app_state WHERE app_id=?1",
+            "DELETE FROM pending_updates WHERE app_id=?1",
+            "DELETE FROM pending_removals WHERE app_id=?1",
+            "DELETE FROM install_targets WHERE app_id=?1",
+            "DELETE FROM ownership_manifests WHERE app_id=?1",
+            "DELETE FROM removal_records WHERE app_id=?1",
+        ] {
+            tx.execute(sql, [app])?;
+        }
+        tx.execute("DELETE FROM apps WHERE id=?1", [app])?;
         tx.commit()?;
         Ok(())
     }
@@ -339,6 +435,37 @@ impl Store {
     pub fn finish_update(&self, app: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM pending_updates WHERE app_id=?1", [app])?;
+        Ok(())
+    }
+
+    /// The persisted pending-removal marker JSON for `app`, if one is active.
+    /// Callers normally hold the app lock before reading or writing it.
+    pub fn pending_removal(&self, app: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT marker FROM pending_removals WHERE app_id=?1",
+                [app],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Persist or clear the pending-removal marker JSON for `app`.
+    pub fn set_pending_removal(&self, app: &str, marker: Option<&str>) -> Result<()> {
+        match marker {
+            Some(marker) => {
+                self.conn.execute(
+                    "INSERT INTO pending_removals(app_id, marker) VALUES(?1, ?2)
+                     ON CONFLICT(app_id) DO UPDATE SET marker=excluded.marker",
+                    (app, marker),
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM pending_removals WHERE app_id=?1", [app])?;
+            }
+        }
         Ok(())
     }
 

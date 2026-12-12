@@ -147,10 +147,25 @@ pub enum Cmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Remove proven Updatium-owned installation files and integration
+    /// Uninstall selected effects for an app (distinct from untrack, cleanup, and rollback)
     Uninstall {
         id: String,
-        /// Apply the ownership-aware removal after reviewing the preview
+        /// Remove proven Updatium-owned installation files and integration
+        /// (default when no scope flag is given)
+        #[arg(long)]
+        managed: bool,
+        /// Run the configured provider/installer removal hook; never inferred
+        #[arg(long)]
+        provider: bool,
+        /// Irreversibly forget configuration, database rows, known versions,
+        /// ownership evidence, retained snapshots, and history
+        #[arg(long)]
+        forget: bool,
+        /// Confirm irreversible forget by repeating the app ID exactly;
+        /// required together with --forget --yes to apply that scope
+        #[arg(long = "confirm-forget", value_name = "ID", requires = "forget")]
+        confirm_forget: Option<String>,
+        /// Apply the selected removal scopes after reviewing the preview
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -764,6 +779,7 @@ pub(crate) fn edit_config(path: &Path) -> Result<()> {
 
 pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
     let _lock = e.lock_app(id)?;
+    e.ensure_no_pending_removal(id)?;
     let app: AppFile = crate::config::load_apps(&e.home_paths().apps_d())?
         .into_iter()
         .find(|a| a.id == id)
@@ -810,17 +826,69 @@ pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
 
 fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
     println!("{title}: {} ({})", preview.app_id, preview.operation);
+    if !preview.scopes.is_empty() {
+        let scopes: Vec<&str> = preview
+            .scopes
+            .iter()
+            .map(|scope| match scope {
+                crate::engine::RemovalScope::Managed => "managed",
+                crate::engine::RemovalScope::Provider => "provider",
+                crate::engine::RemovalScope::Forget => "forget",
+            })
+            .collect();
+        println!("  scopes: {}", scopes.join(", "));
+    }
+    if let Some(marker) = &preview.pending_removal {
+        println!(
+            "  pending removal: {} ({})",
+            marker.summary(),
+            marker.detail
+        );
+    }
     if preview.removable.is_empty() {
         println!("  no removable items");
     }
     for item in &preview.removable {
         println!("  remove: {item}");
     }
+    if let Some(provider) = &preview.provider_removal {
+        println!(
+            "  provider: {}: {} (timeout {}s)",
+            provider.source,
+            provider.argv.join(" "),
+            provider.timeout_secs
+        );
+    }
+    if let Some(forget) = &preview.forget {
+        if let Some(path) = &forget.configuration {
+            println!("  forget configuration: {}", path.display());
+        }
+        if let Some(path) = &forget.downloads {
+            println!("  forget download cache: {}", path.display());
+        }
+        for path in &forget.retained_snapshots {
+            println!("  forget retained snapshot: {}", path.display());
+        }
+        for path in &forget.staging {
+            println!("  forget staging: {}", path.display());
+        }
+        if let Some(path) = &forget.source_checkout {
+            println!("  forget managed source checkout: {}", path.display());
+        }
+        println!("  forget database rows and history");
+        println!(
+            "  forget is irreversible: configuration, known versions, ownership evidence, retained snapshots, and history will be dropped; applying requires --confirm-forget {}",
+            preview.app_id
+        );
+    }
     for item in &preview.preserved {
         println!("  preserve: {item}");
     }
     for item in &preview.limitations {
         println!("  note: {item}");
+    }
+    for action in &preview.actions {
+        println!("  applied: {action}");
     }
 }
 
@@ -955,40 +1023,154 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Untrack { id, yes } | Cmd::Uninstall { id, yes } => {
+        Cmd::Untrack { id, yes } => {
             let engine = Engine::new(cli.home.as_deref())?;
-            let untrack = matches!(&cli.command, Cmd::Untrack { .. });
-            let preview = if untrack {
-                engine.preview_untrack(id)?
-            } else {
-                engine.preview_uninstall(id)?
+            let preview = match engine.preview_untrack(id) {
+                Ok(preview) => preview,
+                Err(error) => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "preview": serde_json::Value::Null,
+                                "applied": serde_json::Value::Null,
+                                "error": format!("{error:#}"),
+                                "pending_removal": engine.pending_removal(id).ok().flatten(),
+                                "exit_code": 1,
+                            }))?
+                        );
+                        return Ok(1);
+                    }
+                    return Err(error);
+                }
             };
             if !cli.json {
-                print_removal_preview(&preview, "Preview");
+                print_removal_preview(&preview, "Untrack preview");
                 if !yes {
                     println!("No changes made. Pass --yes to apply; the scope is rechecked.");
                 }
             }
+            let mut outcome_error = None;
             let applied = if *yes {
-                Some(if untrack {
-                    engine.apply_untrack(id, &preview)?
-                } else {
-                    engine.apply_uninstall(id, &preview)?
-                })
+                match engine.apply_untrack(id, &preview) {
+                    Ok(result) => Some(result),
+                    Err(error) => {
+                        outcome_error = Some(format!("{error:#}"));
+                        None
+                    }
+                }
             } else {
                 None
+            };
+            let pending_removal = engine.pending_removal(id).ok().flatten();
+            let exit_code = if outcome_error.is_some() { 1 } else { 0 };
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "preview": preview,
+                        "applied": applied,
+                        "error": outcome_error,
+                        "pending_removal": pending_removal,
+                        "exit_code": exit_code,
+                    }))?
+                );
+            } else if let Some(result) = &applied {
+                print_removal_preview(result, "Untrack applied");
+            }
+            if let Some(error) = &outcome_error {
+                eprintln!("error: {error}");
+            }
+            Ok(exit_code)
+        }
+        Cmd::Uninstall {
+            id,
+            managed,
+            provider,
+            forget,
+            confirm_forget,
+            yes,
+        } => {
+            let engine = Engine::new(cli.home.as_deref())?;
+            let selection = crate::engine::RemovalSelection::new(*managed, *provider, *forget);
+            let preview = match engine.preview_uninstall_with(id, selection) {
+                Ok(preview) => preview,
+                Err(error) => {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "preview": serde_json::Value::Null,
+                                "applied": serde_json::Value::Null,
+                                "error": format!("{error:#}"),
+                                "pending_removal": engine.pending_removal(id).ok().flatten(),
+                                "exit_code": 1,
+                            }))?
+                        );
+                        return Ok(1);
+                    }
+                    return Err(error);
+                }
+            };
+            if !cli.json {
+                print_removal_preview(&preview, "Uninstall preview");
+                if !yes {
+                    println!("No changes made. Pass --yes to apply; the scope is rechecked.");
+                }
+            }
+            let mut outcome_error = None;
+            let applied = if *yes {
+                if *forget && confirm_forget.as_deref() != Some(id.as_str()) {
+                    outcome_error = Some(format!(
+                        "refusing to forget '{id}': pass --confirm-forget {id} with --forget --yes after reviewing the irreversible preview"
+                    ));
+                    None
+                } else {
+                    match tokio::runtime::Runtime::new() {
+                        Ok(runtime) => {
+                            match runtime.block_on(engine.apply_uninstall(id, &preview)) {
+                                Ok(result) => Some(result),
+                                Err(error) => {
+                                    outcome_error = Some(format!("{error:#}"));
+                                    None
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            outcome_error = Some(format!("{error:#}"));
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let pending_removal = engine.pending_removal(id).ok().flatten();
+            let exit_code = if outcome_error.is_none() {
+                0
+            } else if pending_removal.is_some() {
+                2
+            } else {
+                1
             };
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(
-                        &serde_json::json!({"preview": preview, "applied": applied})
-                    )?
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "preview": preview,
+                        "applied": applied,
+                        "error": outcome_error,
+                        "pending_removal": pending_removal,
+                        "exit_code": exit_code,
+                    }))?
                 );
             } else if let Some(result) = &applied {
-                print_removal_preview(result, "Applied");
+                print_removal_preview(result, "Uninstall applied");
             }
-            Ok(0)
+            if let Some(error) = &outcome_error {
+                eprintln!("error: {error}");
+            }
+            Ok(exit_code)
         }
         Cmd::Verify { id } => {
             let engine = Engine::new(cli.home.as_deref())?;

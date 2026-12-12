@@ -505,6 +505,34 @@ pub struct InstallCtx<'a> {
     pub on_extracted: Option<&'a (dyn Fn() + Send + Sync)>,
 }
 
+/// A rendered, deliberate removal action. Never selected implicitly by the
+/// engine; it is only executed when the caller selects the provider scope.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RemovalHook {
+    pub source: String,
+    pub argv: Vec<String>,
+    pub timeout_secs: u64,
+    /// Present for external installer plugins (protocol `uninstall` verb).
+    #[serde(skip_serializing)]
+    pub(crate) plugin: Option<ExternalInstaller>,
+}
+
+impl RemovalHook {
+    pub fn plugin(&self) -> Option<&ExternalInstaller> {
+        self.plugin.as_ref()
+    }
+}
+
+/// Everything a plugin needs to implement the `uninstall` verb.
+pub struct ExternalUninstallCtx<'a> {
+    pub app_id: &'a str,
+    pub version: Option<&'a str>,
+    pub extra: &'a serde_json::Value,
+    pub home: &'a HomePaths,
+    pub target: Option<&'a Path>,
+    pub installed: &'a [std::path::PathBuf],
+}
+
 /// What an installer did. The engine records completion, then applies optional
 /// link and desktop integrations using the returned publication or exec hint.
 #[derive(Debug)]
@@ -515,6 +543,11 @@ pub struct InstallOutcome {
     pub exec_hint: Option<PathBuf>,
     /// Some → engine links the published files and derives the desktop exec.
     pub publication: Option<Publication>,
+    /// Paths an external plugin claimed it installed; persisted for its
+    /// uninstall payload and identity display, never deleted by managed scope.
+    pub installed: Vec<String>,
+    /// Package name read from an installed `.deb`, when available.
+    pub package: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -550,6 +583,8 @@ impl Installer for AppimageInstaller {
             actions: vec![format!("installed {}", dest.display())],
             exec_hint: Some(dest),
             publication: None,
+            installed: Vec::new(),
+            package: None,
         })
     }
 }
@@ -582,6 +617,8 @@ impl Installer for ArchiveInstaller {
             actions: vec![format!("published {} artifacts", pubn.published.len())],
             exec_hint: None,
             publication: Some(pubn),
+            installed: Vec::new(),
+            package: None,
         })
     }
 }
@@ -606,6 +643,8 @@ impl Installer for DirInstaller {
             actions: vec![format!("published {} artifacts", pubn.published.len())],
             exec_hint: None,
             publication: Some(pubn),
+            installed: Vec::new(),
+            package: None,
         })
     }
 }
@@ -656,6 +695,7 @@ impl Installer for DebInstaller {
         if !substituted {
             argv.push(download_str);
         }
+        let package = deb_package_name(download).await;
         let timeout = std::time::Duration::from_secs(ctx.cfg.timeout_secs.unwrap_or(600));
         let out = crate::exec::run(&argv, None, timeout, true).await?;
         anyhow::ensure!(
@@ -674,12 +714,38 @@ impl Installer for DebInstaller {
             )],
             exec_hint: None,
             publication: None,
+            installed: Vec::new(),
+            package,
         })
     }
 }
 
-/// An external installer plugin executable (protocol v2 `install` verb).
-#[derive(Debug)]
+/// Read the package name from a verified `.deb`. Best effort: a missing
+/// `dpkg-deb` or malformed output records no identity but does not invalidate
+/// an otherwise successful installation.
+async fn deb_package_name(path: &Path) -> Option<String> {
+    let argv = vec![
+        "dpkg-deb".to_string(),
+        "-f".to_string(),
+        path.to_string_lossy().into_owned(),
+        "Package".to_string(),
+    ];
+    let out = crate::exec::run(&argv, None, std::time::Duration::from_secs(10), true)
+        .await
+        .ok()?;
+    if !out.status {
+        return None;
+    }
+    out.stdout_tail
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// An external installer plugin executable (protocol v2 `install` and
+/// optional `uninstall` verbs).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExternalInstaller {
     pub basename: String,
     pub path: PathBuf,
@@ -700,11 +766,21 @@ struct PluginInstallOut {
     #[serde(default)]
     actions: Vec<String>,
     exec: Option<String>,
-    /// Part of the wire contract (what the plugin claims it installed);
+    /// Part of the wire contract (what the plugin claims it installed).
+    #[serde(default)]
+    installed: Vec<String>,
+}
+
+/// Wire format of an external installer's `uninstall` response.
+#[derive(serde::Deserialize)]
+struct PluginUninstallOut {
+    #[serde(default)]
+    actions: Vec<String>,
+    /// Part of the wire contract (what the plugin claims it removed);
     /// parsed for completeness, not consumed by the engine.
     #[allow(dead_code)]
     #[serde(default)]
-    installed: Vec<String>,
+    removed: Vec<String>,
 }
 
 impl ExternalInstaller {
@@ -713,13 +789,13 @@ impl ExternalInstaller {
             self.path.to_string_lossy().into_owned(),
             subcommand.to_string(),
         ];
-        let out = crate::exec::run_with_stdin(
+        let out = crate::exec::run_bounded(
             &argv,
-            None,
             std::time::Duration::from_secs(60),
-            true,
+            64 * 1024,
             stdin_json.map(|s| s.as_bytes()),
             &[],
+            None,
         )
         .await?;
         anyhow::ensure!(
@@ -732,8 +808,8 @@ impl ExternalInstaller {
         Ok(out.stdout_tail)
     }
 
-    /// Handshake: protocol >= 2, the `install` verb declared, id matches filename.
-    async fn handshake(&self) -> Result<()> {
+    /// Handshake: protocol >= 2, the requested verb declared, id matches filename.
+    async fn handshake(&self, verb: &str) -> Result<()> {
         let stdout = self.invoke("describe", None).await?;
         let d: InstallerDescribe = serde_json::from_str(stdout.trim())
             .with_context(|| format!("external installer {}: bad describe JSON", self.basename))?;
@@ -744,9 +820,9 @@ impl ExternalInstaller {
                 d.protocol
             );
         }
-        if !d.verbs.iter().any(|v| v == "install") {
+        if !d.verbs.iter().any(|v| v == verb) {
             bail!(
-                "external installer '{}': does not declare the 'install' verb",
+                "external installer '{}': does not declare the '{verb}' verb",
                 self.basename
             );
         }
@@ -758,6 +834,63 @@ impl ExternalInstaller {
             );
         }
         Ok(())
+    }
+
+    /// Run the declared `uninstall` verb. The handshake is repeated here so a
+    /// preview never substitutes for the plugin's current declaration.
+    pub async fn uninstall(
+        &self,
+        ctx: &ExternalUninstallCtx<'_>,
+        timeout_secs: u64,
+    ) -> Result<Vec<String>> {
+        self.handshake("uninstall").await?;
+        let home_root = home_root_path(ctx.home);
+        let payload = serde_json::json!({
+            "app": ctx.app_id,
+            "version": ctx.version,
+            "config": ctx.extra,
+            "paths": {
+                "install_target": ctx.target.map(|p| p.to_string_lossy().into_owned()),
+                "current": ctx.home.install_current(ctx.app_id).to_string_lossy().into_owned(),
+                "home": home_root.map(|p| p.to_string_lossy().into_owned()),
+                "installed": ctx.installed.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            },
+        });
+        let payload_str = payload.to_string();
+        let home_str = home_root.map(|p| p.to_string_lossy().into_owned());
+        let mut env_pairs: Vec<(&str, &str)> = Vec::new();
+        if let Some(hs) = &home_str {
+            env_pairs.push(("UPDATIUM_HOME", hs));
+        }
+        let argv = vec![
+            self.path.to_string_lossy().into_owned(),
+            "uninstall".to_string(),
+        ];
+        let out = crate::exec::run_bounded(
+            &argv,
+            std::time::Duration::from_secs(timeout_secs),
+            64 * 1024,
+            Some(payload_str.as_bytes()),
+            &env_pairs,
+            None,
+        )
+        .await?;
+        anyhow::ensure!(
+            out.status,
+            "external installer '{}' uninstall failed ({}){}",
+            self.basename,
+            out.code
+                .map(|code| format!("exit code {code}"))
+                .unwrap_or_else(|| "terminated by signal".into()),
+            if out.stderr_tail.is_empty() {
+                String::new()
+            } else {
+                format!(":\n{}", out.stderr_tail)
+            }
+        );
+        let parsed: PluginUninstallOut = serde_json::from_str(out.stdout_tail.trim())
+            .with_context(|| format!("external installer {}: bad uninstall JSON", self.basename))?;
+        Ok(parsed.actions)
     }
 }
 
@@ -772,7 +905,7 @@ impl Installer for ExternalInstaller {
     }
 
     async fn install(&self, ctx: &InstallCtx) -> Result<InstallOutcome> {
-        self.handshake().await?;
+        self.handshake("install").await?;
         let home_root = home_root_path(ctx.home);
         let payload = serde_json::json!({
             "app": ctx.app_id,
@@ -818,6 +951,8 @@ impl Installer for ExternalInstaller {
             actions: parsed.actions,
             exec_hint: parsed.exec.map(PathBuf::from),
             publication: None,
+            installed: parsed.installed,
+            package: None,
         })
     }
 }
@@ -896,6 +1031,13 @@ pub fn discover_external(global: &GlobalConfig) -> Vec<ExternalInstaller> {
     }
 
     out_sort(found)
+}
+
+/// Resolve one external installer by basename from the current discovery set.
+pub fn external_named(global: &GlobalConfig, name: &str) -> Option<ExternalInstaller> {
+    discover_external(global)
+        .into_iter()
+        .find(|plugin| plugin.basename == name)
 }
 
 fn out_sort(found: HashMap<String, PathBuf>) -> Vec<ExternalInstaller> {

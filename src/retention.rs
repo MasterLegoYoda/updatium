@@ -186,13 +186,28 @@ pub fn record(home: &HomePaths, id: &str, version: &str) -> Result<()> {
     Ok(())
 }
 
-/// List retained versions, newest first. Duplicate version strings are possible.
+/// List retained version strings, newest first. Duplicate version strings are possible.
 pub fn list(home: &HomePaths, id: &str) -> Result<Vec<String>> {
     let (_, root) = paths(home, id)?;
     Ok(snapshots(&root)?
         .into_iter()
         .map(|s| s.manifest.version)
         .collect())
+}
+
+/// Validated retained-snapshot directories that local-forget would remove.
+/// Returns an empty list when the app has no managed install directory.
+pub fn pending_removal(home: &HomePaths, id: &str) -> Result<Vec<PathBuf>> {
+    let app = home.installs().join(id);
+    match std::fs::symlink_metadata(&app) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspecting {}", app.display()));
+        }
+        Ok(_) => {}
+    }
+    let (_, root) = paths(home, id)?;
+    Ok(snapshots(&root)?.into_iter().map(|s| s.path).collect())
 }
 
 /// Restore the newest retained snapshot with this exact version. The current
