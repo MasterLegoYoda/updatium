@@ -47,6 +47,11 @@ async fn frame_rows(engine: &Engine) -> Vec<UiRow> {
         let latest = latest_result.ok().flatten();
         let status = if !app.enabled {
             Status::Disabled
+        } else if let Ok(Some(marker)) = engine.pending_removal(&app.id) {
+            Status::Error(format!(
+                "removal pending or interrupted: {}",
+                marker.summary()
+            ))
         } else if let Ok(Some(version)) = engine.pending_update(&app.id) {
             Status::Error(format!("update to {version} incomplete or running"))
         } else if engine.is_pending_approval(&app.id).unwrap_or(false) {
@@ -529,8 +534,14 @@ fn worker_refresh(
                         }
                     },
                 };
+                let pending_removal = engine.pending_removal(&app.id).ok().flatten();
                 let status = if !app.enabled {
                     Status::Disabled
+                } else if let Some(marker) = pending_removal {
+                    Status::Error(format!(
+                        "removal pending or interrupted: {}",
+                        marker.summary()
+                    ))
                 } else if let Some(report) = reports.get(&app.id) {
                     match &report.status {
                         Status::Error(_) => report.status.clone(),
@@ -1220,6 +1231,7 @@ fn confirm_action(ui: &mut UiState, home: Option<&Path>, tx: &mpsc::Sender<Cmd>)
                     "config file identity changed; refusing to delete {}",
                     path.display()
                 );
+                Engine::new(home)?.ensure_no_pending_removal(&id)?;
                 Ok(current)
             }) {
                 Ok(path) => match std::fs::remove_file(&path)

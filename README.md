@@ -416,8 +416,9 @@ then use `updatium update <id> --force` to retry the current latest release;
 the marker clears after a successful retry. Retrying user-supplied commands or
 external plugins can repeat side effects, so inspect those before forcing.
 
-Updates and approvals for the same app ID under the same Updatium home use a
-nonblocking per-app lock; a concurrent operation is refused. Acquisition retries
+Updates, approvals, removals, and rollback for the same app ID under the same
+Updatium home use a nonblocking per-app lock; a concurrent operation is refused.
+Acquisition retries
 for a short bounded window so a file descriptor transiently inherited by a
 concurrent fork/exec does not produce a false “operation running” error. This
 protects the managed checkout, staging, download use, and installed-state writes
@@ -961,9 +962,10 @@ forget plan, and, after application, the actions performed.
   retains unrelated directories. Installed state is cleared only when all
   recorded installation files are gone and the managed tree can be removed;
   otherwise it is preserved. Application data outside recorded paths is never
-  deleted. Desktop entries created manually through Updatium are also recorded;
-  existing unverified or modified entries are not overwritten or removed by its
-  desktop command.
+  deleted. Desktop entries and binary links created during installation or
+  through the `desktop` command are recorded the same way and are removed only
+  while their fingerprints still match; existing unverified or modified entries
+  are not overwritten or removed by its desktop command.
 - **`--provider`** runs the one removal hook configured for the app's install
   or provider shape. A hook is never inferred merely because a file, package,
   or plugin is configured, and `--provider` without a hook is an error. The
@@ -1006,6 +1008,21 @@ are not attempted. Partial failures therefore leave the earlier effects and
 their local state visible instead of claiming complete removal. The scope is
 recomputed under the app lock immediately before application; if the preview
 no longer matches, the command refuses and must be reviewed again.
+
+Before the first destructive scope, Updatium persists a pending-removal marker
+under the same per-app lock used by updates, approvals, and rollback. The
+marker records the selected scopes, completed scopes, and the latest failure.
+If a scope fails or the process stops, the marker remains, installed state and
+ownership evidence are retained, and the error, preview, and TUI status report
+what remains. While it is active, updates, approvals, rollback, untrack, and
+desktop-entry changes for that app are blocked; removal itself still refuses
+apps with a pending update. Rerun `uninstall` with exactly the same scopes to
+resume: completed scopes are skipped and incomplete scopes are attempted
+again. The marker clears only after every selected scope succeeds (a
+successful `--forget` deletes it with the other app rows). A provider hook
+that succeeded but whose completion could not be recorded before process death
+can be repeated on retry, so inspect non-idempotent hook effects before
+rerunning it.
 
 `verify` is the installed-file check: it re-hashes every path in the ownership
 manifest against the fingerprint recorded at install time and reports it as

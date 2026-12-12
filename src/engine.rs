@@ -27,7 +27,9 @@ use std::sync::Arc;
 #[path = "ownership.rs"]
 pub(crate) mod ownership;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RemovalScope {
     /// Individually proven managed files, binary links, and desktop entries.
@@ -131,9 +133,95 @@ pub struct RemovalPreview {
     pub provider_removal: Option<crate::installer::RemovalHook>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forget: Option<ForgetPreview>,
+    /// Persisted incomplete-removal marker, when a previous attempt stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_removal: Option<PendingRemoval>,
     /// Populated after application only; never part of the confirmed scope.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+}
+
+pub const PENDING_REMOVAL_FORMAT: u32 = 1;
+
+/// Durable marker written under the app lock before any destructive removal
+/// scope runs. It records the selected scopes, the scopes that completed
+/// successfully, and the latest failure/detail so a retry can report exactly
+/// what remains without repeating completed provider effects.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingRemoval {
+    pub format: u32,
+    pub started_at: String,
+    pub scopes: Vec<RemovalScope>,
+    pub completed: Vec<RemovalScope>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl PendingRemoval {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let marker: Self =
+            serde_json::from_str(raw).context("persisted pending-removal marker is invalid")?;
+        anyhow::ensure!(
+            marker.format == PENDING_REMOVAL_FORMAT,
+            "persisted pending-removal marker has unsupported format {}",
+            marker.format
+        );
+        anyhow::ensure!(
+            !marker.scopes.is_empty(),
+            "persisted pending-removal marker has no scopes"
+        );
+        for (index, scope) in marker.scopes.iter().enumerate() {
+            anyhow::ensure!(
+                !marker.scopes[..index].contains(scope),
+                "persisted pending-removal marker repeats scope {}",
+                removal_scope_label(*scope)
+            );
+        }
+        for scope in &marker.completed {
+            anyhow::ensure!(
+                marker.scopes.contains(scope),
+                "persisted pending-removal marker completed unselected scope {}",
+                removal_scope_label(*scope)
+            );
+        }
+        Ok(marker)
+    }
+
+    pub fn remaining(&self) -> Vec<RemovalScope> {
+        self.scopes
+            .iter()
+            .copied()
+            .filter(|scope| !self.completed.contains(scope))
+            .collect()
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "completed: {}; remaining: {}",
+            removal_scope_labels(&self.completed),
+            removal_scope_labels(&self.remaining())
+        )
+    }
+}
+
+fn removal_scope_label(scope: RemovalScope) -> &'static str {
+    match scope {
+        RemovalScope::Managed => "managed",
+        RemovalScope::Provider => "provider",
+        RemovalScope::Forget => "forget",
+    }
+}
+
+fn removal_scope_labels(scopes: &[RemovalScope]) -> String {
+    if scopes.is_empty() {
+        "none".to_string()
+    } else {
+        scopes
+            .iter()
+            .map(|scope| removal_scope_label(*scope))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 struct RemovalPlan {
@@ -651,6 +739,18 @@ impl Engine {
         // check.
         self.store
             .sync_apps(&[(app.id.as_str(), app.provider.as_str(), app.enabled)])?;
+        if let Some(marker) = self.pending_removal(id)? {
+            return Ok(UpdateReport {
+                app: id.to_owned(),
+                from: self.installed_for(&app).await,
+                failed: Some(format!(
+                    "removal of '{id}' is pending or interrupted ({}; {}); rerun uninstall with the same scopes before updating",
+                    marker.detail,
+                    marker.summary()
+                )),
+                ..Default::default()
+            });
+        }
         let pending = self.store.pending_update(id)?;
         if let Some(version) = &pending {
             if !o.force && !o.dry_run {
@@ -952,6 +1052,7 @@ impl Engine {
     /// List snapshots only for a currently recorded managed installation.
     pub fn rollback_versions(&self, id: &str) -> Result<Vec<String>> {
         let _lock = self.lock_app(id)?;
+        self.ensure_no_pending_removal(id)?;
         let app = self
             .load_apps()?
             .into_iter()
@@ -967,6 +1068,7 @@ impl Engine {
     /// Restore a retained managed tree; external effects and data are untouched.
     pub fn rollback(&self, id: &str, requested: Option<&str>) -> Result<String> {
         let _lock = self.lock_app(id)?;
+        self.ensure_no_pending_removal(id)?;
         let app = self
             .load_apps()?
             .into_iter()
@@ -2615,6 +2717,36 @@ impl Engine {
         }
     }
 
+    /// Read the persisted pending-removal marker, if a previous removal did
+    /// not complete. This remains available without app configuration.
+    pub fn pending_removal(&self, id: &str) -> Result<Option<PendingRemoval>> {
+        let Some(raw) = self.store.pending_removal(id)? else {
+            return Ok(None);
+        };
+        PendingRemoval::parse(&raw).map(Some)
+    }
+
+    fn persist_pending_removal(&self, id: &str, marker: &PendingRemoval) -> Result<()> {
+        self.store
+            .set_pending_removal(id, Some(&serde_json::to_string(marker)?))
+    }
+
+    pub(crate) fn ensure_no_pending_removal(&self, id: &str) -> Result<()> {
+        if let Some(marker) = self.pending_removal(id)? {
+            let detail = if marker.detail.is_empty() {
+                "previous removal did not complete".to_string()
+            } else {
+                marker.detail.clone()
+            };
+            bail!(
+                "removal of '{id}' is pending or interrupted ({detail}; {}). \
+                 Rerun uninstall with the same scopes to resume it; updates, approvals, rollback, and desktop changes are blocked meanwhile",
+                marker.summary()
+            );
+        }
+        Ok(())
+    }
+
     /// Read the persisted removal identity. This is separate from ownership
     /// evidence and is available after `apps.d` configuration is removed.
     pub fn removal_record(&self, id: &str) -> Result<Option<RemovalRecord>> {
@@ -2727,6 +2859,17 @@ impl Engine {
         if let Some(version) = self.store.pending_update(id)? {
             bail!("update to {version} is pending or interrupted; resolve it before removal");
         }
+        let pending_removal = self.pending_removal(id)?;
+        if !uninstall {
+            self.ensure_no_pending_removal(id)?;
+        } else if let Some(marker) = &pending_removal {
+            anyhow::ensure!(
+                selection.scopes() == marker.scopes,
+                "removal of '{id}' is pending with scopes [{}]; rerun uninstall with the same scopes ({})",
+                removal_scope_labels(&marker.scopes),
+                marker.summary()
+            );
+        }
         let scopes = if uninstall {
             selection.scopes()
         } else {
@@ -2741,6 +2884,11 @@ impl Engine {
             limitations: Vec::new(),
             provider_removal: None,
             forget: None,
+            pending_removal: if uninstall {
+                pending_removal.clone()
+            } else {
+                None
+            },
             actions: Vec::new(),
         };
         let mut managed_clearable = false;
@@ -2766,6 +2914,12 @@ impl Engine {
             let record = raw_record
                 .as_deref()
                 .and_then(|raw| RemovalRecord::parse(raw).ok());
+            if let Some(marker) = &pending_removal {
+                preview.limitations.push(format!(
+                    "A previous removal is pending or interrupted ({}); rerunning the same scopes skips completed scopes and retains installed state and ownership evidence until each remaining scope succeeds.",
+                    marker.summary()
+                ));
+            }
             preview.limitations.push(
                 "Only individually recorded, fingerprint-matching files and links are removed; legacy, adopted, external, and modified targets are preserved."
                     .into(),
@@ -2848,7 +3002,15 @@ impl Engine {
                         .into(),
                 );
             }
-            if selection.provider {
+            let provider_already_completed = pending_removal
+                .as_ref()
+                .is_some_and(|marker| marker.completed.contains(&RemovalScope::Provider));
+            if selection.provider && provider_already_completed {
+                preview.limitations.push(
+                    "Provider removal already completed and will not be repeated during this pending-removal retry."
+                        .into(),
+                );
+            } else if selection.provider {
                 let version = self
                     .store
                     .state(id)?
@@ -3002,12 +3164,14 @@ impl Engine {
         id: &str,
         confirmed: &RemovalPreview,
     ) -> Result<RemovalPreview> {
+        let _operation = crate::lock::try_shared(&self.home, "an uninstall")?;
         let _lock = self.lock_app(id)?;
         anyhow::ensure!(
             !confirmed.scopes.is_empty(),
             "no removal scope selected; preview and select at least one scope"
         );
         let selection = RemovalSelection::from_scopes(&confirmed.scopes);
+        let existing_marker = self.pending_removal(id)?;
         let plan = self.removal_plan(id, true, selection)?;
         let mut expected = confirmed.clone();
         expected.actions.clear();
@@ -3015,28 +3179,158 @@ impl Engine {
             plan.preview == expected,
             "removal scope changed; preview and confirm again"
         );
+
+        // Persist the marker after the preview/scope recheck, before any
+        // destructive provider, managed, or forget work starts. A retry
+        // reuses the marker and skips only scopes recorded as completed.
+        let mut marker = if let Some(marker) = existing_marker {
+            marker
+        } else {
+            let marker = PendingRemoval {
+                format: PENDING_REMOVAL_FORMAT,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                scopes: selection.scopes(),
+                completed: Vec::new(),
+                detail: "removal started".to_string(),
+            };
+            self.persist_pending_removal(id, &marker)?;
+            let _ = self.store.event(
+                "removal_started",
+                Some(id),
+                Some(
+                    &serde_json::json!({
+                        "scopes": marker
+                            .scopes
+                            .iter()
+                            .map(|scope| removal_scope_label(*scope))
+                            .collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                ),
+            );
+            marker
+        };
+
         let mut actions = Vec::new();
-        if selection.provider {
-            let provider = plan
-                .provider
-                .as_ref()
-                .context("provider removal hook disappeared before execution")?;
-            actions.extend(self.run_provider_removal(id, provider).await?);
+        let mut forget_completed = false;
+        for scope in [
+            RemovalScope::Provider,
+            RemovalScope::Managed,
+            RemovalScope::Forget,
+        ] {
+            if !selection.enabled(scope) {
+                continue;
+            }
+            if marker.completed.contains(&scope) {
+                actions.push(format!(
+                    "{} removal already completed; not repeated",
+                    removal_scope_label(scope)
+                ));
+                continue;
+            }
+
+            let stage_result: Result<Vec<String>> = match scope {
+                RemovalScope::Provider => match plan.provider.as_ref() {
+                    Some(provider) => self.run_provider_removal(id, provider).await,
+                    None => Err(anyhow::anyhow!(
+                        "provider removal hook disappeared before execution"
+                    )),
+                },
+                RemovalScope::Managed => {
+                    let mut stage_actions = Vec::new();
+                    self.apply_managed_removal(id, &plan, &mut stage_actions)
+                        .map(|()| stage_actions)
+                }
+                RemovalScope::Forget => match plan.preview.forget.as_ref() {
+                    Some(forget) => {
+                        let mut stage_actions = Vec::new();
+                        self.apply_forget(id, forget, &mut stage_actions)
+                            .map(|()| stage_actions)
+                    }
+                    None => Err(anyhow::anyhow!("forget scope disappeared before execution")),
+                },
+            };
+
+            match stage_result {
+                Ok(stage_actions) => {
+                    actions.extend(stage_actions);
+                    if !marker.completed.contains(&scope) {
+                        marker.completed.push(scope);
+                    }
+                    marker.detail = format!("{} removal completed", removal_scope_label(scope));
+                    if scope == RemovalScope::Forget {
+                        // Successful forget_app deletes every row, including this marker.
+                        forget_completed = true;
+                    } else if let Err(error) = self.persist_pending_removal(id, &marker) {
+                        marker.detail = format!(
+                            "{} removal completed but recording progress failed: {error:#}",
+                            removal_scope_label(scope)
+                        );
+                        let _ = self.record_removal_failure(id, &marker);
+                        return Err(error).context(format!(
+                            "removal of '{id}' did not complete ({}); installed state and ownership evidence retained",
+                            marker.summary()
+                        ));
+                    }
+                }
+                Err(error) => {
+                    marker.detail =
+                        format!("{} removal failed: {error:#}", removal_scope_label(scope));
+                    let _ = self.record_removal_failure(id, &marker);
+                    return Err(error).context(format!(
+                        "removal of '{id}' did not complete ({}; {}); installed state and ownership evidence retained. Inspect the installation and history, fix the cause, then rerun uninstall with the same scopes",
+                        marker.detail, marker.summary()
+                    ));
+                }
+            }
         }
-        if selection.managed {
-            self.apply_managed_removal(id, &plan, &mut actions)?;
-        }
-        if selection.forget {
-            let forget = plan
-                .preview
-                .forget
-                .as_ref()
-                .context("forget scope disappeared before execution")?;
-            self.apply_forget(id, forget, &mut actions)?;
+
+        if !forget_completed {
+            self.store.set_pending_removal(id, None)?;
+            let _ = self.store.event(
+                "removal_completed",
+                Some(id),
+                Some(
+                    &serde_json::json!({
+                        "scopes": marker
+                            .scopes
+                            .iter()
+                            .map(|scope| removal_scope_label(*scope))
+                            .collect::<Vec<_>>(),
+                    })
+                    .to_string(),
+                ),
+            );
         }
         let mut result = plan.preview;
+        result.pending_removal = None;
         result.actions = actions;
         Ok(result)
+    }
+
+    fn record_removal_failure(&self, id: &str, marker: &PendingRemoval) -> Result<()> {
+        self.persist_pending_removal(id, marker)?;
+        let _ = self.store.event(
+            "removal_failed",
+            Some(id),
+            Some(
+                &serde_json::json!({
+                    "detail": marker.detail,
+                    "completed": marker
+                        .completed
+                        .iter()
+                        .map(|scope| removal_scope_label(*scope))
+                        .collect::<Vec<_>>(),
+                    "remaining": marker
+                        .remaining()
+                        .iter()
+                        .map(|scope| removal_scope_label(*scope))
+                        .collect::<Vec<_>>(),
+                })
+                .to_string(),
+            ),
+        );
+        Ok(())
     }
 
     async fn run_provider_removal(
@@ -3180,15 +3474,29 @@ impl Engine {
             actions.push(format!("removed download cache {}", path.display()));
         }
         for path in &forget.retained_snapshots {
-            std::fs::remove_dir_all(path)
-                .with_context(|| format!("removing retained snapshot {}", path.display()))?;
-            actions.push(format!("removed retained snapshot {}", path.display()));
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => actions.push(format!("removed retained snapshot {}", path.display())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("removing retained snapshot {}", path.display()));
+                }
+            }
         }
         for path in &forget.staging {
-            std::fs::remove_dir_all(path)
-                .with_context(|| format!("removing staging directory {}", path.display()))?;
-            let _ = std::fs::remove_file(path.with_extension("owner"));
-            actions.push(format!("removed staging directory {}", path.display()));
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(path.with_extension("owner"));
+                    actions.push(format!("removed staging directory {}", path.display()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(path.with_extension("owner"));
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("removing staging directory {}", path.display()));
+                }
+            }
         }
         if let Some(path) = &forget.source_checkout {
             anyhow::ensure!(
@@ -3244,6 +3552,7 @@ impl Engine {
     /// Returns (old_hash, new_hash).
     pub fn approve(&self, id: &str) -> Result<(Option<String>, String)> {
         let _lock = self.lock_app(id)?;
+        self.ensure_no_pending_removal(id)?;
         let app = self
             .load_apps()?
             .into_iter()

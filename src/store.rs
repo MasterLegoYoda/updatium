@@ -17,6 +17,9 @@ pub const EVENT_KINDS: &[&str] = &[
     "install_started",
     "install_ok",
     "rollback_ok",
+    "removal_started",
+    "removal_failed",
+    "removal_completed",
     "integration_failed",
     "install_failed",
     "applied",
@@ -38,6 +41,8 @@ CREATE TABLE IF NOT EXISTS app_state(
   script_hash TEXT, last_check TEXT, last_error TEXT);
 CREATE TABLE IF NOT EXISTS pending_updates(
   app_id TEXT PRIMARY KEY REFERENCES apps(id), version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_removals(
+  app_id TEXT PRIMARY KEY REFERENCES apps(id), marker TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS install_targets(
   app_id TEXT PRIMARY KEY REFERENCES apps(id), path BLOB NOT NULL, is_dir INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS ownership_manifests(
@@ -330,7 +335,8 @@ impl Store {
                      OR EXISTS(SELECT 1 FROM app_state WHERE app_id=?1)
                      OR EXISTS(SELECT 1 FROM install_targets WHERE app_id=?1)
                      OR EXISTS(SELECT 1 FROM ownership_manifests WHERE app_id=?1)
-                     OR EXISTS(SELECT 1 FROM removal_records WHERE app_id=?1)",
+                     OR EXISTS(SELECT 1 FROM removal_records WHERE app_id=?1)
+                     OR EXISTS(SELECT 1 FROM pending_removals WHERE app_id=?1)",
                 [app],
                 |r| r.get(0),
             )
@@ -383,6 +389,7 @@ impl Store {
             "DELETE FROM known_versions WHERE app_id=?1",
             "DELETE FROM app_state WHERE app_id=?1",
             "DELETE FROM pending_updates WHERE app_id=?1",
+            "DELETE FROM pending_removals WHERE app_id=?1",
             "DELETE FROM install_targets WHERE app_id=?1",
             "DELETE FROM ownership_manifests WHERE app_id=?1",
             "DELETE FROM removal_records WHERE app_id=?1",
@@ -428,6 +435,37 @@ impl Store {
     pub fn finish_update(&self, app: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM pending_updates WHERE app_id=?1", [app])?;
+        Ok(())
+    }
+
+    /// The persisted pending-removal marker JSON for `app`, if one is active.
+    /// Callers normally hold the app lock before reading or writing it.
+    pub fn pending_removal(&self, app: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT marker FROM pending_removals WHERE app_id=?1",
+                [app],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Persist or clear the pending-removal marker JSON for `app`.
+    pub fn set_pending_removal(&self, app: &str, marker: Option<&str>) -> Result<()> {
+        match marker {
+            Some(marker) => {
+                self.conn.execute(
+                    "INSERT INTO pending_removals(app_id, marker) VALUES(?1, ?2)
+                     ON CONFLICT(app_id) DO UPDATE SET marker=excluded.marker",
+                    (app, marker),
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM pending_removals WHERE app_id=?1", [app])?;
+            }
+        }
         Ok(())
     }
 

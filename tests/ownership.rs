@@ -552,3 +552,291 @@ type = "dir"
     engine.apply_uninstall("demo", &preview).await.unwrap();
     assert!(!checkout.exists());
 }
+
+#[tokio::test]
+async fn pending_removal_marker_blocks_other_operations_and_retry_resumes() {
+    use updatium::engine::{RemovalScope, RemovalSelection};
+
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    let fail = home.path().join("fail-provider");
+    let marker = home.path().join("provider-ok");
+    std::fs::write(&fail, b"fail").unwrap();
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "html-links"
+url = "https://example.com/"
+link_regex = 'href="(?P<href>[^\"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+[install]
+type = "appimage"
+uninstall_cmd = ["sh", "-c", "if test -f {}; then echo boom >&2; exit 7; fi; printf ok > {}", "sh"]
+"#,
+            fail.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "html-links", true)]).unwrap();
+    store.record_install("demo", "1.0.0", None).unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let preview = engine
+        .preview_uninstall_with("demo", RemovalSelection::new(false, true, false))
+        .unwrap();
+    assert!(preview.pending_removal.is_none());
+    let error = engine.apply_uninstall("demo", &preview).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("did not complete"), "{message}");
+    assert!(message.contains("exit code 7"), "{message}");
+
+    let pending = engine
+        .pending_removal("demo")
+        .unwrap()
+        .expect("pending removal marker");
+    assert_eq!(pending.scopes, vec![RemovalScope::Provider]);
+    assert!(pending.completed.is_empty());
+    assert_eq!(pending.remaining(), vec![RemovalScope::Provider]);
+    assert!(pending.detail.contains("exit code 7"), "{}", pending.detail);
+    assert_eq!(
+        store
+            .state("demo")
+            .unwrap()
+            .unwrap()
+            .installed_version
+            .as_deref(),
+        Some("1.0.0")
+    );
+
+    let wrong_scope = engine.preview_uninstall("demo").unwrap_err().to_string();
+    assert!(wrong_scope.contains("same scopes"), "{wrong_scope}");
+    let update = engine.update("demo", &Default::default()).await.unwrap();
+    assert!(
+        update
+            .failed
+            .as_deref()
+            .is_some_and(|failed| failed.contains("pending or interrupted")),
+        "{update:?}"
+    );
+    assert!(
+        engine
+            .approve("demo")
+            .unwrap_err()
+            .to_string()
+            .contains("pending or interrupted")
+    );
+    assert!(
+        engine
+            .rollback_versions("demo")
+            .unwrap_err()
+            .to_string()
+            .contains("pending or interrupted")
+    );
+    assert!(
+        engine
+            .preview_untrack("demo")
+            .unwrap_err()
+            .to_string()
+            .contains("pending or interrupted")
+    );
+
+    std::fs::remove_file(&fail).unwrap();
+    let retry = engine
+        .preview_uninstall_with("demo", RemovalSelection::new(false, true, false))
+        .unwrap();
+    assert!(retry.pending_removal.is_some(), "{retry:?}");
+    engine.apply_uninstall("demo", &retry).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "ok");
+    assert!(engine.pending_removal("demo").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn provider_completion_is_not_repeated_when_managed_removal_fails() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use updatium::engine::{RemovalScope, RemovalSelection};
+
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    let count = home.path().join("provider-count");
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "command"
+check_cmd = ["sh", "-c", "printf '1.0.0\n'"]
+apply_cmd = ["true"]
+remove_cmd = ["sh", "-c", "printf x >> {}", "sh", "{{{{app}}}}"]
+[install]
+type = "none"
+"#,
+            count.display()
+        ),
+    )
+    .unwrap();
+
+    let root = home.path().join("state/installs/demo/current");
+    std::fs::create_dir_all(&root).unwrap();
+    let managed = root.join("managed");
+    std::fs::write(&managed, b"owned").unwrap();
+    let store = Store::open(&home.path().join("state/state.db")).unwrap();
+    store.sync_apps(&[("demo", "command", true)]).unwrap();
+    store
+        .record_install("demo", "1.0.0", Some((&root, true)))
+        .unwrap();
+    let mode = std::fs::metadata(&managed).unwrap().permissions().mode() & 0o7777;
+    let fingerprint = format!("file:{mode:o}:{}", hex::encode(Sha256::digest(b"owned")));
+    let manifest = serde_json::json!([
+        {"path": managed, "fingerprint": fingerprint, "installation": true}
+    ]);
+    rusqlite::Connection::open(home.path().join("state/state.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO ownership_manifests(app_id, manifest) VALUES('demo', ?1)",
+            [manifest.to_string()],
+        )
+        .unwrap();
+
+    let engine = Engine::new(Some(home.path())).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let selection = RemovalSelection::new(true, true, false);
+    let preview = engine.preview_uninstall_with("demo", selection).unwrap();
+    let error = engine.apply_uninstall("demo", &preview).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("did not complete"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    assert!(managed.exists());
+    let marker = engine
+        .pending_removal("demo")
+        .unwrap()
+        .expect("pending removal marker");
+    assert_eq!(marker.completed, vec![RemovalScope::Provider]);
+    assert_eq!(marker.remaining(), vec![RemovalScope::Managed]);
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let retry = engine.preview_uninstall_with("demo", selection).unwrap();
+    assert!(retry.provider_removal.is_none(), "{retry:?}");
+    assert!(retry.pending_removal.is_some());
+    engine.apply_uninstall("demo", &retry).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    assert!(!managed.exists());
+    assert!(engine.pending_removal("demo").unwrap().is_none());
+    assert_eq!(
+        store.state("demo").unwrap().unwrap().installed_version,
+        None
+    );
+}
+
+#[tokio::test]
+async fn desktop_command_entry_and_foreign_link_are_handled_by_ownership_proof() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "-q"]);
+    std::fs::write(repo.path().join("content"), b"installed").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    git(&["tag", "b1000"]);
+
+    let home = tempfile::tempdir().unwrap();
+    let apps = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&apps).unwrap();
+    std::fs::write(
+        apps.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "source-build"
+repo_url = "{}"
+ref_regex = '^refs/tags/b\d+$'
+[build]
+steps = [["cp", "content", "tool"]]
+tracked_files = ["content"]
+artifacts = ["tool"]
+[install]
+type = "dir"
+link_bins = ["tool"]
+[install.desktop]
+name = "Demo"
+"#,
+            repo.path().display()
+        ),
+    )
+    .unwrap();
+    let engine = Engine::new(Some(home.path())).unwrap();
+    let report = engine.update("demo", &Default::default()).await.unwrap();
+    assert!(
+        report.installed && report.integration_failures.is_empty(),
+        "{report:?}"
+    );
+
+    let root = home.path().join("state/installs/demo/current");
+    let link = home.path().join("state/bin/tool");
+    let desktop = home.path().join("state/applications/updatium.demo.desktop");
+    assert!(root.join("tool").exists() && link.is_symlink() && desktop.exists());
+
+    // Recreate the desktop entry through the desktop command, so its
+    // ownership evidence comes from that path rather than installation.
+    std::fs::remove_file(&desktop).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_updatium"))
+        .args(["--home", home.path().to_str().unwrap(), "desktop", "demo"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "desktop command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(desktop.exists());
+
+    // A replaced binary link is foreign to the recorded fingerprint and
+    // must be preserved, while the proven file and desktop entry are removed.
+    std::fs::remove_file(&link).unwrap();
+    symlink("/bin/true", &link).unwrap();
+    let preview = engine.preview_uninstall("demo").unwrap();
+    assert!(
+        preview
+            .removable
+            .iter()
+            .any(|path| path == &desktop.display().to_string())
+    );
+    assert!(
+        preview
+            .removable
+            .iter()
+            .any(|path| path == &root.join("tool").display().to_string())
+    );
+    assert!(
+        !preview
+            .removable
+            .iter()
+            .any(|path| path == &link.display().to_string())
+    );
+    engine.apply_uninstall("demo", &preview).await.unwrap();
+    assert!(!desktop.exists());
+    assert!(!root.join("tool").exists());
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("/bin/true"));
+}

@@ -774,6 +774,7 @@ pub(crate) fn edit_config(path: &Path) -> Result<()> {
 
 pub(crate) fn manage_desktop(e: &Engine, id: &str, remove: bool) -> Result<()> {
     let _lock = e.lock_app(id)?;
+    e.ensure_no_pending_removal(id)?;
     let app: AppFile = crate::config::load_apps(&e.home_paths().apps_d())?
         .into_iter()
         .find(|a| a.id == id)
@@ -831,6 +832,13 @@ fn print_removal_preview(preview: &crate::engine::RemovalPreview, title: &str) {
             })
             .collect();
         println!("  scopes: {}", scopes.join(", "));
+    }
+    if let Some(marker) = &preview.pending_removal {
+        println!(
+            "  pending removal: {} ({})",
+            marker.summary(),
+            marker.detail
+        );
     }
     if preview.removable.is_empty() {
         println!("  no removable items");
