@@ -23,6 +23,7 @@ const SIG_NAME: &str = "app-1.0.0.AppImage.minisig";
 enum SigRoute {
     Body(String),
     Status(u16),
+    Delay(std::time::Duration, String),
 }
 
 #[derive(Clone)]
@@ -30,6 +31,7 @@ struct Shared {
     base: String,
     siblings: Vec<(String, SigRoute)>,
     hits: Arc<AtomicUsize>,
+    digest: Option<String>,
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -38,6 +40,13 @@ fn sha256(bytes: &[u8]) -> String {
 
 async fn serve(
     siblings: Vec<(&str, SigRoute)>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    serve_with_digest(siblings, None).await
+}
+
+async fn serve_with_digest(
+    siblings: Vec<(&str, SigRoute)>,
+    digest: Option<String>,
 ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -49,6 +58,7 @@ async fn serve(
             .map(|(name, route)| (name.to_owned(), route))
             .collect(),
         hits: hits.clone(),
+        digest,
     };
     let router = Router::new()
         .route(
@@ -58,10 +68,14 @@ async fn serve(
                     if q.get("page").map(String::as_str).unwrap_or("1") != "1" {
                         return Json(serde_json::json!([]));
                     }
-                    let mut assets = vec![serde_json::json!({
+                    let mut artifact = serde_json::json!({
                         "name": ASSET,
                         "browser_download_url": format!("{}/dl/{ASSET}", s.base),
-                    })];
+                    });
+                    if let Some(digest) = &s.digest {
+                        artifact["digest"] = serde_json::json!(digest);
+                    }
+                    let mut assets = vec![artifact];
                     for (name, _) in &s.siblings {
                         assets.push(serde_json::json!({
                             "name": name,
@@ -86,6 +100,10 @@ async fn serve(
                         }
                         Some((_, SigRoute::Status(code))) => {
                             (StatusCode::from_u16(*code).unwrap(), String::new()).into_response()
+                        }
+                        Some((_, SigRoute::Delay(delay, body))) => {
+                            tokio::time::sleep(*delay).await;
+                            (StatusCode::OK, body.clone()).into_response()
                         }
                         None => (StatusCode::NOT_FOUND, String::new()).into_response(),
                     }
@@ -141,14 +159,18 @@ fn write_script(home: &std::path::Path, body: &str) -> std::path::PathBuf {
 
 /// Verifier that logs both argv paths and accepts only the exact artifact
 /// and `GOOD-SIG` sidecar contents.
-fn checker_script(home: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+fn checker_script(
+    home: &std::path::Path,
+    artifact_line: &str,
+    signature_line: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
     let log = home.join("verifier-args.log");
     let script = write_script(
         home,
         &format!(
             r#"printf '%s\n%s\n' "$1" "$2" >> '{}'
-grep -qx 'APPIMAGE-BYTES' "$1" || exit 3
-grep -qx 'GOOD-SIG' "$2" || {{ echo SECRET-STDERR-XYZ; exit 4; }}
+grep -qx '{artifact_line}' "$1" || exit 3
+grep -qx '{signature_line}' "$2" || {{ echo SECRET-STDERR-XYZ; exit 4; }}
 exit 0"#,
             log.display()
         ),
@@ -173,7 +195,7 @@ fn detail(events: &[EventRow], outer: &str, kind: &str) -> serde_json::Value {
 async fn required_valid_signature_installs_and_records() {
     let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Body("GOOD-SIG\n".into()))]).await;
     let home = tempfile::tempdir().unwrap();
-    let (script, log) = checker_script(home.path());
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("required", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -215,7 +237,7 @@ async fn required_valid_signature_installs_and_records() {
 async fn required_missing_signature_stops_before_install() {
     let (base, _hits, server) = serve(vec![]).await;
     let home = tempfile::tempdir().unwrap();
-    let (script, log) = checker_script(home.path());
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("required", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -251,7 +273,7 @@ async fn required_missing_signature_stops_before_install() {
 async fn prefer_missing_signature_warns_and_installs() {
     let (base, _hits, server) = serve(vec![]).await;
     let home = tempfile::tempdir().unwrap();
-    let (script, log) = checker_script(home.path());
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("prefer", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -277,7 +299,7 @@ async fn prefer_missing_signature_warns_and_installs() {
 async fn invalid_signature_stops_even_with_force_and_leaks_nothing() {
     let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Body("BAD-SIG\n".into()))]).await;
     let home = tempfile::tempdir().unwrap();
-    let (script, _log) = checker_script(home.path());
+    let (script, _log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("prefer", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -351,7 +373,7 @@ async fn off_policy_never_fetches_or_verifies() {
 async fn required_fetch_failure_stops() {
     let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Status(500))]).await;
     let home = tempfile::tempdir().unwrap();
-    let (script, log) = checker_script(home.path());
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("required", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -429,7 +451,7 @@ async fn ambiguous_siblings_fail_closed_without_fetch() {
     ])
     .await;
     let home = tempfile::tempdir().unwrap();
-    let (script, log) = checker_script(home.path());
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
     write_app(home.path(), &base, &sig_block("required", &script, 5));
     let engine = Engine::new(Some(home.path())).unwrap();
 
@@ -455,5 +477,315 @@ async fn ambiguous_siblings_fail_closed_without_fetch() {
         .collect();
     candidates.sort_unstable();
     assert_eq!(candidates, vec!["app-1.0.0.AppImage.asc", SIG_NAME]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn prefer_html_suffix_404_is_absence() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route(
+            "/",
+            get(|| async { r#"<a href="/dl/app-1.0.0.AppImage">download</a>"# }),
+        )
+        .route(
+            "/dl/{name}",
+            get(|Path(name): Path<String>| async move {
+                if name == ASSET {
+                    (StatusCode::OK, ARTIFACT.to_owned()).into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, String::new()).into_response()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    let dir = home.path().join("config/apps.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "html-links"
+url = "{base}/"
+link_regex = 'href="(?P<href>[^"]+\.AppImage)"'
+version_capture = '(?P<version>\d+\.\d+\.\d+)'
+allow_insecure_http = true
+signature_policy = "prefer"
+signature_cmd = ["{}", "{{artifact}}", "{{signature}}"]
+signature_suffix = ".minisig"
+signature_timeout_secs = 5
+
+[install]
+type = "appimage"
+target = "{}"
+"#,
+            script.display(),
+            home.path().display()
+        ),
+    )
+    .unwrap();
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    assert!(rep.installed && rep.failed.is_none(), "{rep:?}");
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|warning| warning.contains("no signature published")),
+        "{:?}",
+        rep.warnings
+    );
+    assert!(!log.exists(), "verifier must not run on HTML 404 absence");
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let missing = detail(&events, "verify_failed", "signature_missing");
+    assert_eq!(missing["signature_source"], "html_suffix");
+    assert_eq!(missing["level"], "warn");
+    server.abort();
+}
+
+#[tokio::test]
+async fn advertised_sidecar_404_is_fetch_failure_even_under_prefer() {
+    let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Status(404))]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("prefer", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("signature fetch failed"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+    assert!(!log.exists());
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let failed = detail(&events, "verify_failed", "signature_fetch_failed");
+    assert_eq!(failed["reason"], "http_status");
+    assert_eq!(failed["http_status"], 404);
+    server.abort();
+}
+
+#[tokio::test]
+async fn fetch_timeout_is_fetch_failure() {
+    let (base, _hits, server) = serve(vec![(
+        SIG_NAME,
+        SigRoute::Delay(std::time::Duration::from_secs(3), "GOOD-SIG\n".into()),
+    )])
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("required", &script, 1));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let started = std::time::Instant::now();
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("signature fetch failed"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+    assert!(!log.exists());
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let failed = detail(&events, "verify_failed", "signature_fetch_failed");
+    assert_eq!(failed["reason"], "timeout");
+    server.abort();
+}
+
+#[tokio::test]
+async fn tampered_artifact_fails_verification() {
+    let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Body("GOOD-SIG\n".into()))]).await;
+    let home = tempfile::tempdir().unwrap();
+    let (script, _log) = checker_script(home.path(), "EXPECTED-ARTIFACT", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("required", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("(exit 3)"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let invalid = detail(&events, "verify_failed", "signature_invalid");
+    assert_eq!(invalid["exit_code"], 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unsafe_artifact_path_fails_closed_before_verifier() {
+    let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Body("GOOD-SIG\n".into()))]).await;
+    let home = tempfile::Builder::new()
+        .prefix("gate test ")
+        .tempdir()
+        .unwrap();
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("required", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("(render_failed)"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+    assert!(!log.exists(), "verifier must not run with an unsafe path");
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let failed = detail(&events, "verify_failed", "signature_verifier_failed");
+    assert_eq!(failed["reason"], "render_failed");
+    server.abort();
+}
+
+fn write_plugin(home: &std::path::Path, body: &str) {
+    let dir = home.join("config/providers.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("stub");
+    std::fs::write(&path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn plugin_stub(base: &str, signature_url: Option<&str>) -> String {
+    let sig = signature_url
+        .map(|url| format!(r#","signature_url":"{url}""#))
+        .unwrap_or_default();
+    format!(
+        r##"#!/bin/sh
+case "$1" in
+  describe) echo '{{"protocol":1,"id":"stub"}}' ;;
+  check) cat >/dev/null; printf '%s' '{{"releases":[{{"version":"1.0.0","published_at":null,"assets":[{{"name":"app-1.0.0.AppImage","url":"{base}/dl/app-1.0.0.AppImage"{sig}}}]}}]}}' ;;
+  *) exit 9 ;;
+esac
+"##
+    )
+}
+
+fn write_external_app(home: &std::path::Path, sig_block: &str) {
+    let dir = home.join("config/apps.d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("demo.toml"),
+        format!(
+            r#"
+id = "demo"
+provider = "external:stub"
+allow_insecure_http = true
+{sig_block}
+[install]
+type = "appimage"
+target = "{}"
+"#,
+            home.display()
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn external_without_signature_url_follows_missing_policy() {
+    let (base, _hits, server) = serve(vec![]).await;
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), &plugin_stub(&base, None));
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_external_app(home.path(), &sig_block("required", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("no signature available"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+    assert!(!log.exists());
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let missing = detail(&events, "verify_failed", "signature_missing");
+    assert!(missing["signature_source"].is_null(), "{missing}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn external_supplied_signature_url_verifies() {
+    let (base, _hits, server) = serve(vec![(SIG_NAME, SigRoute::Body("GOOD-SIG\n".into()))]).await;
+    let home = tempfile::tempdir().unwrap();
+    let sig_url = format!("{base}/dl/{SIG_NAME}");
+    write_plugin(home.path(), &plugin_stub(&base, Some(&sig_url)));
+    let (script, _log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_external_app(home.path(), &sig_block("required", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    assert!(rep.installed && rep.failed.is_none(), "{rep:?}");
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let verified = detail(&events, "verify_ok", "signature_verified");
+    assert_eq!(verified["signature_source"], "external_plugin");
+    server.abort();
+}
+
+#[tokio::test]
+async fn valid_signature_does_not_excuse_digest_mismatch() {
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    let (base, hits, server) = serve_with_digest(
+        vec![(SIG_NAME, SigRoute::Body("GOOD-SIG\n".into()))],
+        Some(wrong),
+    )
+    .await;
+    let home = tempfile::tempdir().unwrap();
+    let (script, log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("required", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    let failure = rep.failed.as_deref().unwrap();
+    assert!(failure.contains("digest mismatch"), "{failure}");
+    assert!(!rep.installed, "{rep:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "digest gate runs first");
+    assert!(!log.exists(), "verifier must not run after digest mismatch");
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let _mismatch = detail(&events, "verify_failed", "digest_mismatch");
+    assert!(
+        !events.iter().any(|event| event
+            .detail
+            .as_deref()
+            .is_some_and(|text| text.contains("signature_verified"))),
+        "{events:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn valid_digest_and_missing_signature_under_prefer_both_recorded() {
+    let good = format!("sha256:{}", sha256(ARTIFACT.as_bytes()));
+    let (base, _hits, server) = serve_with_digest(vec![], Some(good)).await;
+    let home = tempfile::tempdir().unwrap();
+    let (script, _log) = checker_script(home.path(), "APPIMAGE-BYTES", "GOOD-SIG");
+    write_app(home.path(), &base, &sig_block("prefer", &script, 5));
+    let engine = Engine::new(Some(home.path())).unwrap();
+
+    let rep = engine.update("demo", &UpdateOpts::default()).await.unwrap();
+    assert!(rep.installed && rep.failed.is_none(), "{rep:?}");
+    assert!(
+        rep.actions
+            .iter()
+            .any(|action| action == &format!("digest verified {ASSET}")),
+        "{:?}",
+        rep.actions
+    );
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|warning| warning.contains("no signature published")),
+        "{:?}",
+        rep.warnings
+    );
+
+    let events = engine.history(Some("demo"), 100).unwrap();
+    let _digest = detail(&events, "verify_ok", "verify_ok");
+    let missing = detail(&events, "verify_failed", "signature_missing");
+    assert_eq!(missing["level"], "warn");
     server.abort();
 }

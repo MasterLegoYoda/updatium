@@ -211,18 +211,18 @@ mirroring `asset_selector`/`remove_cmd` handling):
 
 ## Documentation tasks
 
-- [ ] README "Checksums, sizes, and verification": document D1–D4, including
+- [x] README "Checksums, sizes, and verification": document D1–D4, including
       exact absence rules, why `prefer` permits signature stripping, and why
       a pinned signature is not version/freshness protection.
-- [ ] Update the app-file common keys and Security model. State that app
+- [x] Update the app-file common keys and Security model. State that app
       signature policy does not apply to `updatium self-update` in any mode (D6).
-- [ ] Provide `minisign` (`.minisig`) and `gpgv` (`.asc`) examples that name
+- [x] Provide `minisign` (`.minisig`) and `gpgv` (`.asc`) examples that name
       a locally pinned key or dedicated keyring, without auto-fetching trust
       material.
-- [ ] Clarify the existing "signatures are excluded from executable
+- [x] Clarify the existing "signatures are excluded from executable
       selection" note: still excluded as *installable* artifacts, now fetched
       as verification inputs when a policy is configured.
-- [ ] Check off implementation and test tasks as they land; remove the
+- [x] Check off implementation and test tasks as they land; remove the
       Future-candidates bullet from `todo.md` once the feature ships.
 
 ## Test tasks
@@ -231,40 +231,40 @@ Mirror `tests/digest_verification.rs` with a local fixture server and a
 fixture verifier that checks both input files, not only a fixed exit status.
 No external cryptographic tools or services are required for these tests.
 
-- [ ] Config: default `off`; bad policy string; missing/empty `signature_cmd`;
+- [x] Config: default `off`; bad policy string; missing/empty `signature_cmd`;
       cmd set with `off`; unsupported provider rejection; each error names the
       app file and key. TOML/YAML/JSON parity spot-check.
-- [ ] `off`: update installs with zero signature requests to the fixture
+- [x] `off`: update installs with zero signature requests to the fixture
       server and zero verifier invocations (sentinel file).
-- [ ] `prefer` + missing signature: installs, warning recorded, history shows
+- [x] `prefer` + missing signature: installs, warning recorded, history shows
       `signature_missing` at warn level.
-- [ ] `required` + missing signature: hard stop, installer sentinel absent,
+- [x] `required` + missing signature: hard stop, installer sentinel absent,
       `verify_failed` recorded, download retained.
-- [ ] Present but invalid (artifact or sidecar bytes changed): hard stop
+- [x] Present but invalid (artifact or sidecar bytes changed): hard stop
       under `prefer` and `required`; installer never runs even with `--force`.
-- [ ] Valid signature + valid digest installs; valid signature + digest
+- [x] Valid signature + valid digest installs; valid signature + digest
       mismatch still stops at the digest gate; valid digest + missing
       signature under `prefer` installs with both outcomes recorded.
-- [ ] Verifier missing from PATH (spawn error) and verifier exceeding
+- [x] Verifier missing from PATH (spawn error) and verifier exceeding
       `signature_timeout_secs`: distinct diagnostics, both fail closed,
       bounded runtime (no hang).
-- [ ] Oversized bodies and disallowed HTTP URLs or redirect hops fail closed.
+- [x] Oversized bodies and disallowed HTTP URLs or redirect hops fail closed.
       Under `prefer`, exercise the HTML 404 absence case separately from
       advertised-sidecar 404, server error, and transport timeout failures.
-- [ ] Ambiguity: two present sibling candidates with no pinned
+- [x] Ambiguity: two present sibling candidates with no pinned
       `signature_suffix` fails closed and names both; pinned suffix selects
       exactly that one.
-- [ ] Paths are separate absolute argv arguments; unsafe paths, missing or
+- [x] Paths are separate absolute argv arguments; unsafe paths, missing or
       unknown placeholders, and templated executables fail before invocation.
-- [ ] GitHub finds siblings outside the asset filter and rejects duplicate
+- [x] GitHub finds siblings outside the asset filter and rejects duplicate
       case-insensitive matches. HTML appends the suffix to the path, not
       the query. A legacy external plugin without `signature_url` follows
       the missing-signature policy; supplied metadata follows D3.
-- [ ] History: success event carries signature SHA-256/size/source and
+- [x] History: success event carries signature SHA-256/size/source and
       artifact SHA-256; failure kinds match D5. Check history JSON and update
       diagnostics for absence of sentinel secrets in argv, verifier output,
       or sidecar URLs.
-- [ ] Regression: with no signature keys configured, the existing digest
+- [x] Regression: with no signature keys configured, the existing digest
       verification suite passes unchanged (default-off guarantee).
 - [ ] Optional: extend `scripts/e2e.sh` digest-tamper section with a
       signature-tamper scenario (artifact replaced, signature kept).

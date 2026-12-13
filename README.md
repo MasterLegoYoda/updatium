@@ -586,6 +586,11 @@ errors.
 
 Common keys: `id`, `provider`, `enabled` (default true),
 `digest_policy` = `required | prefer | off` (default `prefer`),
+optional `signature_policy` = `off | prefer | required` (default `off`),
+`signature_cmd` (required for `prefer`/`required`), `signature_suffix`
+(required on `html-links`), and `signature_timeout_secs` (default 30,
+range 1–300) for detached-signature verification (see “Checksums, sizes,
+and verification”),
 optional `allow_insecure_http` (permits plain http for this app),
 optional `installed_version_cmd` (argv whose first non-empty stdout line is the
 currently installed version, for installs made outside Updatium), plus one
@@ -723,7 +728,9 @@ the selected match, SHA-512 wins when both algorithms are present.
 Conflicting duplicate digests, ambiguous basenames with different digests,
 unknown or weak algorithms, and bare digests in generic checksum files fail
 closed. Signatures and SBOMs are excluded from executable selection and are
-not checksum sources.
+not checksum sources. They are also excluded as installable artifacts; when
+`signature_policy` is enabled, a signature sidecar is fetched as a
+verification input only (see below), never installed.
 
 `digest_policy` governs missing digests, not a digest that is present:
 `required` stops when no digest is available, `prefer` (default) records a
@@ -741,9 +748,91 @@ length, the global `max_download_mb` cap, and the digest.
 A checksum hosted beside the artifact, or supplied by the same provider
 account, is not independent authentication. It detects corruption, truncation,
 and replacement when the expected value is trustworthy, but a compromised
-origin or account can replace both the artifact and its checksum. Signatures
-are not verified. Use HTTPS and trusted provider configuration;
+origin or account can replace both the artifact and its checksum. Detached
+signatures can close that gap when the verification key is pinned
+out-of-band; Updatium supports that via `signature_policy` (next section).
+Use HTTPS and trusted provider configuration;
 `allow_insecure_http` is only for trusted local endpoints.
+
+### Detached artifact signatures
+
+`signature_policy` = `off | prefer | required` (default `off`) with a
+required `signature_cmd` verifies a detached signature over the exact
+downloaded bytes, using a local verifier whose trust material comes from
+your config — a pinned public key or a dedicated keyring obtained
+independently. Updatium never fetches keys, imports keys, or lets an
+artifact, signature, or provider response supply the trust root. This
+applies only to downloadable app updates (`github-releases`, `html-links`,
+install-capable external plugins); the signature keys are rejected on other
+providers, and `updatium self-update` is unchanged in both modes (its
+binary mode keeps the required-digest rule above; see Security model).
+
+- **Verifier contract.** `signature_cmd` runs as direct argv (never a
+  shell), before any installer — including `sudo` deb installs — as your
+  user, and must treat both files as read-only. `{artifact}` (the download
+  that passed the size/digest gate) and `{signature}` (the fetched sidecar)
+  must each be a standalone argv element and render to absolute paths
+  through the substitution firewall (`[A-Za-z0-9._+/=@:-]`): paths with
+  spaces or other unsafe characters stop verification before anything runs.
+  No stdin; deadline `signature_timeout_secs` (1–300, default 30); output
+  captured at 64 KiB per stream. Only exit 0 passes. A normal nonzero exit
+  is a rejection; spawn failure, signal, timeout, and other runner errors
+  also fail closed. On timeout only the direct verifier child is killed —
+  descendants may survive. Expiry, revocation, key rotation, and chain
+  validation are the verifier's responsibility; Updatium uses only its exit
+  status. Do not point the verifier at ambient trust stores that auto-import
+  keys from the release.
+- **Discovery (update-time only, selected artifact only).** The sidecar is
+  fetched with the app's proxy under a whole-request deadline, a 1 MiB cap,
+  and HTTPS enforced on the initial URL and every redirect (plain HTTP only
+  with `allow_insecure_http`). `github-releases` matches `<asset><suffix>`
+  case-insensitively against the release's full asset list (default suffixes
+  `.minisig`, `.asc`, `.sig`, `.sigstore`, or only the configured
+  `signature_suffix`); multiple matches are ambiguity — candidates are never
+  tried in turn. `html-links` requires `signature_suffix` and probes exactly
+  `<asset-url><suffix>` (appended to the path; the query is preserved and
+  the fragment cleared). External plugins may supply a per-asset
+  `signature_url` in their `check` JSON (no suffix synthesis). Absence
+  means exactly: no GitHub sibling match, an omitted plugin `signature_url`,
+  or a final HTTP 404 from the HTML suffix probe. A 404 from an advertised
+  GitHub/plugin URL, any other unsuccessful HTTP status, timeouts, oversize
+  bodies, and redirect-policy refusals are fetch failures, not absence.
+- **Policy outcomes.** `off` performs no signature discovery, fetch,
+  execution, or signature logging: digest-only behavior is unchanged.
+  `prefer` warns and continues only for absence; ambiguity, fetch failures,
+  invalid signatures, and verifier errors stop the update under either
+  enabled policy, and `--force` does not bypass the gate. Because `prefer`
+  tolerates absence, a compromised origin can strip a signature and the
+  update proceeds — use `required` when publisher authentication is
+  mandatory. Success records `verify_ok` with `kind: "signature_verified"`
+  (asset, policy, artifact and signature SHA-256/size, signature source) and
+  a `signature verified <asset>` action. Failures record `verify_failed`
+  with kind `signature_missing`, `signature_ambiguous`,
+  `signature_fetch_failed`, `signature_invalid`, or
+  `signature_verifier_failed`, using fixed reason codes and numeric
+  exit/HTTP status where available — never raw argv, URLs, or verifier
+  output. The download remains in the cache for inspection after a failure.
+- **What it does not prove.** A pinned signature binds the signer to the
+  exact artifact bytes, not to a version, release date, or freshness: a
+  previously signed older artifact can be replayed. Combine it with
+  `pin`/`range` for rollback protection. The two gates are independent —
+  a valid signature does not excuse a digest mismatch, and a missing digest
+  under `prefer` does not excuse an invalid signature.
+
+Two typical wirings (obtain the public key or keyring out-of-band first;
+nothing is auto-fetched):
+
+```toml
+# minisign, .minisig sidecars in GitHub releases (suffix pin optional there)
+signature_policy = "required"
+signature_cmd = ["minisign", "-V", "-m", "{artifact}", "-x", "{signature}", "-p", "~/.config/updatium/trusted/example.pub"]
+signature_suffix = ".minisig"
+
+# gpgv, .asc sidecar probed on html-links (signature_suffix required there)
+signature_policy = "required"
+signature_cmd = ["gpgv", "--keyring", "~/.config/updatium/trusted/example-keyring.gpg", "{signature}", "{artifact}"]
+signature_suffix = ".asc"
+```
 
 For app updates, download verification happens before installation: the
 streamed download is hashed and checked against the provider digest/size,
@@ -1135,6 +1224,18 @@ Updatium process is using them before removing them.
   unrecorded. A same-origin or same-account checksum is integrity metadata, not
   independent authentication: a compromised origin can replace both the
   artifact and its sidecar.
+* **Signature verification (opt-in)** — `signature_policy = "prefer" | "required"`
+  fetches one detached sidecar for the selected artifact during an update
+  (1 MiB cap, HTTPS on every redirect hop) and runs the configured
+  `signature_cmd` verifier on the exact bytes that passed the digest gate,
+  before any installer runs. The verifier's key or keyring must be pinned in
+  local config and obtained out-of-band; Updatium never fetches or imports
+  trust material. `required` rejects a missing signature; `prefer` tolerates
+  only absence (a compromised origin can strip the signature — use
+  `required` when authentication is mandatory), while ambiguity, fetch
+  failures, invalid signatures, and verifier errors stop the update under
+  either policy. A pinned signature proves signer-to-bytes binding, not
+  version freshness or rollback resistance.
 * **Build-script gate** — source builds hash `tracked_files`; any change stops
   the pipeline until a human approves (diffable snapshot kept).
 * **Archive safety** — zip/tar members are rejected on absolute paths, `..`
@@ -1156,7 +1257,9 @@ Updatium process is using them before removing them.
   selected revision. Use only trusted HTTPS/SSH sources, API endpoints, and
   revisions, and review the resolved commit in the preview. Activation
   replaces only the displayed executable; it does not migrate state or escalate
-  privileges.
+  privileges. App `signature_policy` does not apply to `updatium self-update`
+  in any mode: binary mode keeps its required sha256/sha512 digest and size
+  checks, and source mode keeps its configured repository/ref trust.
 * **Secrets** — GitHub tokens come from `token_cmd` stdout or env at runtime;
   never persisted.
 
