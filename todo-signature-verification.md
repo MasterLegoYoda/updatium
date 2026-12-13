@@ -192,20 +192,20 @@ mirroring `asset_selector`/`remove_cmd` handling):
 
 ### 3. Engine gate
 
-- [ ] Insert step 4b in `Engine::pipeline` (`src/engine.rs`), after the digest
+- [x] Insert step 4b in `Engine::pipeline` (`src/engine.rs`), after the digest
       gate and before installer lookup/dispatch. Show `"Verifying signature"`
       only when enabled. Apply D2 and surface `prefer` absence through
       `UpdateReport.warnings`. Pass the same checked download to the verifier
       and then the installer; do not re-download between them.
-- [ ] Reuse bounded subprocess execution with D1's timeout and capture limits.
+- [x] Reuse bounded subprocess execution with D1's timeout and capture limits.
       Map errors to structured D5 reasons before reporting; the current
       `exec::run_bounded` timeout error includes the expanded command. Document
       that timeout cleanup only targets the direct child.
-- [ ] On success, record the D5 success event and an `UpdateReport` action
+- [x] On success, record the D5 success event and an `UpdateReport` action
       (`signature verified <asset>`). On any failure, the installer must not
       run and `effects_started` stays false; the download remains in cache
       for inspection, exactly as for digest mismatch.
-- [ ] Keep digest and signature gates independent: a valid signature does not
+- [x] Keep digest and signature gates independent: a valid signature does not
       excuse a digest mismatch, and a missing digest under `prefer` does not
       excuse an invalid signature.
 
