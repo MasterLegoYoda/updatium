@@ -422,6 +422,34 @@ impl Default for DigestPolicy {
     }
 }
 
+/// Detached-artifact signature policy. Unlike [`DigestPolicy`] (default
+/// `prefer`), this defaults to `off`: most publishers ship no signature, so
+/// an enabled policy is an explicit opt-in to fetching and verifying one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignaturePolicy {
+    Required,
+    Prefer,
+    Off,
+}
+
+impl Default for SignaturePolicy {
+    fn default() -> Self {
+        SignaturePolicy::Off
+    }
+}
+
+impl SignaturePolicy {
+    /// Lowercase config spelling, for diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignaturePolicy::Required => "required",
+            SignaturePolicy::Prefer => "prefer",
+            SignaturePolicy::Off => "off",
+        }
+    }
+}
+
 /// How the engine installs a release. Builtins cover the native shapes;
 /// `External(name)` delegates installation to an installer plugin (registry key
 /// `external:<name>`).
@@ -856,6 +884,13 @@ pub struct AppSource {
     pub allow_insecure_http: bool,
     /// Effective configured proxy for provider subprocesses.
     pub proxy: Option<String>,
+    /// Effective signature policy. Providers attach signature candidates
+    /// from already-known lists/URLs and, when this is not `off`, keep
+    /// discovered signature sidecars out of installable assets. Fetching
+    /// happens only during an actual update, never in `check`.
+    pub signature_policy: SignaturePolicy,
+    /// Configured `signature_suffix` pin, when set.
+    pub signature_suffix: Option<String>,
     pub kind: SourceKind,
 }
 
@@ -908,6 +943,18 @@ pub struct AppFile {
     pub provider: String,
     pub enabled: bool,
     pub digest_policy: DigestPolicy,
+    /// Detached-signature verification policy; defaults to `off`, which
+    /// performs no signature discovery, fetch, or verifier execution.
+    pub signature_policy: SignaturePolicy,
+    /// Trusted local verifier argv template. `{artifact}` and `{signature}`
+    /// must appear as standalone arguments. Required when the signature
+    /// policy is enabled.
+    pub signature_cmd: Option<Vec<String>>,
+    /// Detached-signature filename suffix: an optional pin on GitHub,
+    /// required on html-links, unsupported for external plugins.
+    pub signature_suffix: Option<String>,
+    /// Verifier deadline in seconds when configured (1–300).
+    pub signature_timeout_secs: Option<u64>,
     pub policy: UpdatePolicy,
     pub allow_insecure_http: bool,
     pub proxy: Option<String>,
@@ -930,6 +977,8 @@ impl AppFile {
         AppSource {
             allow_insecure_http: self.allow_insecure_http,
             proxy: self.proxy.clone(),
+            signature_policy: self.signature_policy,
+            signature_suffix: self.signature_suffix.clone(),
             kind: self.source_kind.clone(),
         }
     }
@@ -1009,6 +1058,14 @@ impl AppFile {
         let digest_policy =
             opt_field::<DigestPolicy>(&mut table, "digest_policy", path_for_errors)?
                 .unwrap_or_default();
+        let signature_policy_opt =
+            opt_field::<SignaturePolicy>(&mut table, "signature_policy", path_for_errors)?;
+        let signature_policy = signature_policy_opt.unwrap_or_default();
+        let signature_cmd = opt_field::<Vec<String>>(&mut table, "signature_cmd", path_for_errors)?;
+        let signature_suffix =
+            opt_field::<String>(&mut table, "signature_suffix", path_for_errors)?;
+        let signature_timeout_secs =
+            opt_field::<u64>(&mut table, "signature_timeout_secs", path_for_errors)?;
         let allow_insecure_http =
             opt_field::<bool>(&mut table, "allow_insecure_http", path_for_errors)?.unwrap_or(false);
         let proxy = opt_field::<String>(&mut table, "proxy", path_for_errors)?;
@@ -1104,6 +1161,18 @@ impl AppFile {
             }
         }
 
+        validate_signature_config(
+            path_for_errors,
+            &provider,
+            &source_kind,
+            &install.kind,
+            signature_policy_opt.is_some(),
+            signature_policy,
+            &signature_cmd,
+            &signature_suffix,
+            &signature_timeout_secs,
+        )?;
+
         validate_hook(
             &format!("{path_for_errors}: [install] uninstall_cmd"),
             &install.uninstall_cmd,
@@ -1161,6 +1230,10 @@ impl AppFile {
             provider,
             enabled,
             digest_policy,
+            signature_policy,
+            signature_cmd,
+            signature_suffix,
+            signature_timeout_secs,
             policy,
             allow_insecure_http,
             proxy,
@@ -1186,6 +1259,184 @@ fn validate_hook(name: &str, cmd: &Option<Vec<String>>) -> Result<()> {
         if cmd.is_empty() || cmd[0].trim().is_empty() {
             bail!("{name} must contain a nonempty executable");
         }
+    }
+    Ok(())
+}
+
+/// Validate the `signature_*` keys as a group. Every error names the app
+/// file and the offending key, mirroring `asset_selector` handling.
+#[allow(clippy::too_many_arguments)]
+fn validate_signature_config(
+    path: &str,
+    provider: &str,
+    source_kind: &SourceKind,
+    install_kind: &InstallType,
+    policy_present: bool,
+    policy: SignaturePolicy,
+    cmd: &Option<Vec<String>>,
+    suffix: &Option<String>,
+    timeout_secs: &Option<u64>,
+) -> Result<()> {
+    let mut present: Vec<&str> = Vec::new();
+    if policy_present {
+        present.push("signature_policy");
+    }
+    if cmd.is_some() {
+        present.push("signature_cmd");
+    }
+    if suffix.is_some() {
+        present.push("signature_suffix");
+    }
+    if timeout_secs.is_some() {
+        present.push("signature_timeout_secs");
+    }
+    if present.is_empty() {
+        return Ok(());
+    }
+
+    let installable_downloads = match source_kind {
+        SourceKind::GithubReleases(_) | SourceKind::HtmlLinks(_) => true,
+        SourceKind::External { .. } => !matches!(install_kind, InstallType::None),
+        _ => false,
+    };
+    if !installable_downloads {
+        let reason = match source_kind {
+            SourceKind::External { .. } => "track-only external plugin (no [install] type)",
+            _ => "provider has no downloadable artifact to verify",
+        };
+        bail!(
+            "{path}: signature key(s) {} unsupported for provider '{provider}': {reason}; \
+             signature verification applies only to github-releases, html-links, and \
+             external providers with an [install] type",
+            present.join(", ")
+        );
+    }
+
+    if policy == SignaturePolicy::Off {
+        let offending: Vec<&str> = present
+            .iter()
+            .copied()
+            .filter(|key| *key != "signature_policy")
+            .collect();
+        if !offending.is_empty() {
+            bail!(
+                "{path}: {} must not be set when signature_policy is 'off'; \
+                 remove them or set signature_policy to 'prefer' or 'required'",
+                offending.join(", ")
+            );
+        }
+        return Ok(());
+    }
+
+    let Some(cmd) = cmd.as_ref() else {
+        bail!(
+            "{path}: signature_cmd is required when signature_policy is '{}'",
+            policy.as_str()
+        );
+    };
+    validate_hook(&format!("{path}: signature_cmd"), &Some(cmd.clone()))?;
+    validate_signature_cmd(path, cmd)?;
+
+    match source_kind {
+        SourceKind::HtmlLinks(_) if suffix.is_none() => {
+            bail!(
+                "{path}: signature_suffix is required for provider 'html-links' when \
+                 signature_policy is '{}'; html-links discovers the detached signature \
+                 by appending the suffix to the artifact URL",
+                policy.as_str()
+            );
+        }
+        SourceKind::External { .. } if suffix.is_some() => {
+            bail!(
+                "{path}: signature_suffix is unsupported for provider '{provider}'; \
+                 external plugins supply a per-asset signature_url instead of \
+                 deriving one from a suffix"
+            );
+        }
+        _ => {}
+    }
+    if let Some(suffix) = suffix {
+        validate_signature_suffix(path, suffix)?;
+    }
+
+    if let Some(timeout) = timeout_secs
+        && !(1..=300).contains(timeout)
+    {
+        bail!("{path}: signature_timeout_secs must be between 1 and 300 seconds (got {timeout})");
+    }
+    Ok(())
+}
+
+/// Enforce the D1 placeholder rules for `signature_cmd` at config load.
+/// The caller has already ensured a nonempty executable via
+/// [`validate_hook`]. Identifier-shaped tokens mirror `exec::substitute`:
+/// any such token other than a standalone `{artifact}`/`{signature}` is an
+/// error; other brace text is literal argv and passes through untouched.
+fn validate_signature_cmd(path: &str, cmd: &[String]) -> Result<()> {
+    if cmd[0].contains(['{', '}']) {
+        bail!(
+            "{path}: signature_cmd executable must be a literal command name or path, \
+             not a placeholder"
+        );
+    }
+    let mut saw_artifact = false;
+    let mut saw_signature = false;
+    for arg in cmd {
+        match arg.as_str() {
+            "{artifact}" => saw_artifact = true,
+            "{signature}" => saw_signature = true,
+            _ => {
+                let mut rest = arg.as_str();
+                while let Some(open) = rest.find('{') {
+                    let after = &rest[open + 1..];
+                    let Some(close) = after.find('}') else {
+                        break;
+                    };
+                    let name = &after[..close];
+                    if !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        if matches!(name, "artifact" | "signature") {
+                            bail!(
+                                "{path}: signature_cmd placeholder '{{{name}}}' must be a \
+                                 standalone argument"
+                            );
+                        }
+                        bail!(
+                            "{path}: signature_cmd contains unsupported placeholder \
+                             '{{{name}}}'; only '{{artifact}}' and '{{signature}}' are \
+                             supported"
+                        );
+                    }
+                    rest = &after[close + 1..];
+                }
+            }
+        }
+    }
+    if !saw_artifact {
+        bail!("{path}: signature_cmd must contain a standalone '{{artifact}}' argument");
+    }
+    if !saw_signature {
+        bail!("{path}: signature_cmd must contain a standalone '{{signature}}' argument");
+    }
+    Ok(())
+}
+
+fn validate_signature_suffix(path: &str, suffix: &str) -> Result<()> {
+    let bytes = suffix.as_bytes();
+    let valid = bytes.len() >= 2
+        && bytes[0] == b'.'
+        && bytes[1].is_ascii_alphanumeric()
+        && bytes[2..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !valid {
+        bail!(
+            "{path}: invalid signature_suffix {suffix:?}: must start with '.' followed by \
+             an ASCII alphanumeric, then only ASCII alphanumerics, '.', '_' or '-'"
+        );
     }
     Ok(())
 }
@@ -1381,6 +1632,330 @@ mod tests {
         }
     }
 
+    const SIG_CMD: &str = "signature_cmd = ['minisign', '-V', '-m', '{artifact}', '-x', \
+        '{signature}', '-p', '/keys/example.pub']\n";
+
+    fn sig_github(extra: &str) -> String {
+        format!(
+            "id = 'demo'\nprovider = 'github-releases'\nrepo = 'o/r'\n{extra}[install]\n\
+             type = 'appimage'\n"
+        )
+    }
+
+    #[test]
+    fn signature_config_defaults_off_and_parses_enabled() {
+        let app = AppFile::parse(GH_OK, "apps.d/freecad.toml").unwrap();
+        assert_eq!(app.signature_policy, SignaturePolicy::Off);
+        assert!(app.signature_cmd.is_none());
+        assert!(app.signature_suffix.is_none());
+        assert!(app.signature_timeout_secs.is_none());
+
+        for policy in [SignaturePolicy::Prefer, SignaturePolicy::Required] {
+            let text = sig_github(&format!(
+                "signature_policy = '{}'\n{SIG_CMD}signature_suffix = '.minisig'\n\
+                 signature_timeout_secs = 45\n",
+                policy.as_str()
+            ));
+            let app = AppFile::parse(&text, "apps.d/demo.toml").unwrap();
+            assert_eq!(app.signature_policy, policy);
+            assert_eq!(app.signature_cmd.as_ref().unwrap()[3], "{artifact}");
+            assert_eq!(app.signature_suffix.as_deref(), Some(".minisig"));
+            assert_eq!(app.signature_timeout_secs, Some(45));
+        }
+
+        let err = AppFile::parse(
+            &sig_github("signature_policy = 'mandatory'\n"),
+            "apps.d/demo.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("apps.d/demo.toml") && err.contains("signature_policy"),
+            "{err}"
+        );
+
+        let err = AppFile::parse(&sig_github("signature_keys = ['x']\n"), "apps.d/demo.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signature_keys"), "{err}");
+    }
+
+    #[test]
+    fn signature_cmd_rules_and_off_rejection() {
+        let err = AppFile::parse(
+            &sig_github("signature_policy = 'required'\n"),
+            "apps.d/demo.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("signature_cmd") && err.contains("required"),
+            "{err}"
+        );
+
+        for extra in [
+            format!("signature_policy = 'off'\n{SIG_CMD}"),
+            "signature_policy = 'off'\nsignature_suffix = '.sig'\n".to_string(),
+            "signature_policy = 'off'\nsignature_timeout_secs = 10\n".to_string(),
+            SIG_CMD.to_string(),
+        ] {
+            let err = AppFile::parse(&sig_github(&extra), "apps.d/demo.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("apps.d/demo.toml")
+                    && err.contains("signature_policy")
+                    && err.contains("'off'"),
+                "{extra} err: {err}"
+            );
+        }
+        let app = AppFile::parse(
+            &sig_github("signature_policy = 'off'\n"),
+            "apps.d/demo.toml",
+        )
+        .unwrap();
+        assert_eq!(app.signature_policy, SignaturePolicy::Off);
+
+        let enabled = |cmd: &str| sig_github(&format!("signature_policy = 'required'\n{cmd}\n"));
+        for (cmd, needle) in [
+            ("signature_cmd = []", "signature_cmd"),
+            (
+                "signature_cmd = ['', '{artifact}', '{signature}']",
+                "signature_cmd",
+            ),
+            ("signature_cmd = ['minisign', '{signature}']", "{artifact}"),
+            ("signature_cmd = ['minisign', '{artifact}']", "{signature}"),
+            (
+                "signature_cmd = ['minisign', '--file={artifact}', '{signature}']",
+                "standalone",
+            ),
+            (
+                "signature_cmd = ['minisign', '{version}', '{artifact}', '{signature}']",
+                "{version}",
+            ),
+            (
+                "signature_cmd = ['{artifact}', '{signature}']",
+                "executable",
+            ),
+            (
+                "signature_cmd = ['minisign-{version}', '{artifact}', '{signature}']",
+                "executable",
+            ),
+        ] {
+            let err = AppFile::parse(&enabled(cmd), "apps.d/demo.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{cmd}: {err}");
+            assert!(
+                err.contains("apps.d/demo.toml") && err.contains("signature_cmd"),
+                "{cmd}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn signature_keys_rejected_on_non_download_providers() {
+        let cases = [
+            ("command", "check_cmd = ['true']\n"),
+            (
+                "source-build",
+                "repo_url = 'https://example.com/repo.git'\nref_regex = '^refs/tags/'\n\
+                 [build]\nsteps = []\ntracked_files = []\nartifacts = []\n",
+            ),
+            (
+                "docker-registry",
+                "image = 'owner/app'\npull_cmd = ['docker']\n",
+            ),
+            ("apt", "package = 'htop'\n"),
+            (
+                "flatpak",
+                "app_id = 'org.example.App'\nremote = 'flathub'\n",
+            ),
+        ];
+        for (provider, fields) in cases {
+            let text = format!(
+                "id = 'x'\nprovider = '{provider}'\nsignature_policy = 'required'\n\
+                 {SIG_CMD}{fields}"
+            );
+            let err = AppFile::parse(&text, "apps.d/x.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(provider) && err.contains("signature_cmd"),
+                "{provider}: {err}"
+            );
+        }
+
+        let text = format!(
+            "id = 'plug'\nprovider = 'external:stub'\nsignature_policy = 'required'\n{SIG_CMD}"
+        );
+        let err = AppFile::parse(&text, "apps.d/plug.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("external:stub")
+                && err.contains("signature_cmd")
+                && err.contains("[install]"),
+            "{err}"
+        );
+
+        let text = format!(
+            "id = 'plug'\nprovider = 'external:stub'\nsignature_policy = 'required'\n\
+             {SIG_CMD}[install]\ntype = 'appimage'\n"
+        );
+        let app = AppFile::parse(&text, "apps.d/plug.toml").unwrap();
+        assert_eq!(app.signature_policy, SignaturePolicy::Required);
+    }
+
+    #[test]
+    fn signature_suffix_and_timeout_validation() {
+        let html = |extra: &str| {
+            format!(
+                "id = 'site'\nprovider = 'html-links'\nurl = 'https://example.com/dl/'\n\
+                 link_regex = 'href=\"(?P<href>[^\"]+)\"'\n\
+                 version_capture = '(?P<version>\\d+)'\n{extra}[install]\ntype = 'appimage'\n"
+            )
+        };
+
+        let err = AppFile::parse(
+            &html(&format!("signature_policy = 'required'\n{SIG_CMD}")),
+            "apps.d/site.toml",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("signature_suffix") && err.contains("html-links"),
+            "{err}"
+        );
+
+        let app = AppFile::parse(
+            &html(&format!(
+                "signature_policy = 'prefer'\n{SIG_CMD}signature_suffix = '.asc'\n"
+            )),
+            "apps.d/site.toml",
+        )
+        .unwrap();
+        assert_eq!(app.signature_suffix.as_deref(), Some(".asc"));
+
+        let text = format!(
+            "id = 'plug'\nprovider = 'external:stub'\nsignature_policy = 'required'\n\
+             {SIG_CMD}signature_suffix = '.sig'\n[install]\ntype = 'appimage'\n"
+        );
+        let err = AppFile::parse(&text, "apps.d/plug.toml")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("signature_suffix") && err.contains("external:stub"),
+            "{err}"
+        );
+
+        for bad in [
+            "minisig",
+            ".",
+            ".-sig",
+            "._sig",
+            ".sig/minisig",
+            ".s ig",
+            ".sig!",
+        ] {
+            let text = sig_github(&format!(
+                "signature_policy = 'required'\n{SIG_CMD}signature_suffix = '{bad}'\n"
+            ));
+            let err = AppFile::parse(&text, "apps.d/demo.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("signature_suffix") && err.contains("apps.d/demo.toml"),
+                "{bad}: {err}"
+            );
+        }
+        for good in [".minisig", ".asc", ".sigstore", ".tar.gz", ".a1"] {
+            let text = sig_github(&format!(
+                "signature_policy = 'required'\n{SIG_CMD}signature_suffix = '{good}'\n"
+            ));
+            let app = AppFile::parse(&text, "apps.d/demo.toml").unwrap();
+            assert_eq!(app.signature_suffix.as_deref(), Some(good));
+        }
+
+        for bad in [0, 301, 3600] {
+            let text = sig_github(&format!(
+                "signature_policy = 'required'\n{SIG_CMD}signature_timeout_secs = {bad}\n"
+            ));
+            let err = AppFile::parse(&text, "apps.d/demo.toml")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("signature_timeout_secs") && err.contains("apps.d/demo.toml"),
+                "{bad}: {err}"
+            );
+        }
+        for good in [1, 300] {
+            let text = sig_github(&format!(
+                "signature_policy = 'required'\n{SIG_CMD}signature_timeout_secs = {good}\n"
+            ));
+            let app = AppFile::parse(&text, "apps.d/demo.toml").unwrap();
+            assert_eq!(app.signature_timeout_secs, Some(good));
+        }
+
+        let value = serde_json::json!({
+            "id": "demo",
+            "provider": "github-releases",
+            "repo": "o/r",
+            "signature_policy": "required",
+            "signature_cmd": ["minisign", "{artifact}", "{signature}"],
+            "signature_timeout_secs": -1
+        });
+        let err = AppFile::parse_value(value, "apps.d/demo.json")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("signature_timeout_secs") && err.contains("apps.d/demo.json"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn signature_config_parses_identically_across_formats() {
+        let toml = sig_github(&format!(
+            "signature_policy = 'required'\n{SIG_CMD}signature_suffix = '.minisig'\n\
+             signature_timeout_secs = 30\n"
+        ));
+        let yaml = r#"
+id: demo
+provider: github-releases
+repo: o/r
+signature_policy: required
+signature_cmd: ["minisign", "-V", "-m", "{artifact}", "-x", "{signature}", "-p", "/keys/example.pub"]
+signature_suffix: ".minisig"
+signature_timeout_secs: 30
+
+install:
+  type: appimage
+"#;
+        let json = r#"{
+            "id": "demo",
+            "provider": "github-releases",
+            "repo": "o/r",
+            "signature_policy": "required",
+            "signature_cmd": ["minisign", "-V", "-m", "{artifact}", "-x", "{signature}", "-p", "/keys/example.pub"],
+            "signature_suffix": ".minisig",
+            "signature_timeout_secs": 30,
+            "install": {"type": "appimage"}
+        }"#;
+        let apps = [
+            AppFile::parse(&toml, "apps.d/demo.toml").unwrap(),
+            AppFile::parse(yaml, "apps.d/demo.yaml").unwrap(),
+            AppFile::parse(json, "apps.d/demo.json").unwrap(),
+        ];
+        for app in &apps {
+            assert_eq!(app.signature_policy, SignaturePolicy::Required);
+            assert_eq!(app.signature_suffix.as_deref(), Some(".minisig"));
+            assert_eq!(app.signature_timeout_secs, Some(30));
+        }
+        assert_eq!(apps[0].signature_cmd, apps[1].signature_cmd);
+        assert_eq!(apps[1].signature_cmd, apps[2].signature_cmd);
+    }
+
     #[test]
     fn selection_keeps_legacy_fallbacks_only_without_a_rule() {
         let release = crate::provider::Release {
@@ -1396,6 +1971,9 @@ mod tests {
                     size: None,
                     digest: None,
                     digest_source: None,
+                    signature_url: None,
+                    signature_source: None,
+                    signature_ambiguous: Vec::new(),
                 })
                 .collect(),
         };
@@ -1457,6 +2035,9 @@ mod tests {
                     size: None,
                     digest: None,
                     digest_source: None,
+                    signature_url: None,
+                    signature_source: None,
+                    signature_ambiguous: Vec::new(),
                 })
                 .collect(),
         };

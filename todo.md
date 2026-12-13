@@ -268,6 +268,26 @@ and enforces published checksums consistently; malformed or ambiguous
 metadata fails closed with an actionable diagnostic; and users can verify
 installed files against recorded hashes without any mutation.
 
+## Future candidates
+
+Single-user project (sole user is the author); pick by personal usefulness,
+not external adoption. Titles only — detailed tasks get written when a
+feature is actually picked up.
+
+- `updatium doctor`: read-only diagnostics across config validity, pending
+  markers, broken links/desktop entries, stale staging/locks, disk use,
+  timer and token status.
+- [x] Artifact signature verification beyond same-origin checksums
+  (`signature_policy` + external verifier) — detailed tasks in
+  [`todo-signature-verification.md`](todo-signature-verification.md).
+- AppImage rollback via retained previous AppImage.
+- Generic JSON-endpoint provider (version URL + selector + asset template).
+- Language-package providers (`pip`/`cargo`/`npm`) on the apt/Flatpak pattern.
+- Release-notes preview in `check` and the TUI.
+- Expand the curated onboarding recipe catalog (currently ripgrep, fd).
+- Schedule UX: `updatium service install/status` around the existing timer
+  units, plus a built-in desktop-notification preset for `notify_cmd`.
+
 ## Completed initial-review work
 
 The checked items below remain completed. Their original priorities are retained

@@ -35,6 +35,9 @@ fn release(version: &str, names: &[&str]) -> Release {
                 size: None,
                 digest: None,
                 digest_source: None,
+                signature_url: None,
+                signature_source: None,
+                signature_ambiguous: Vec::new(),
             })
             .collect(),
     }

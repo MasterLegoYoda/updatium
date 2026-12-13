@@ -5,7 +5,7 @@
 //! pipeline before any build step runs when tracked files changed.
 
 use crate::config::{
-    self, AppFile, DigestPolicy, GlobalConfig, HomePaths, InstallType, SourceKind,
+    self, AppFile, DigestPolicy, GlobalConfig, HomePaths, InstallType, SignaturePolicy, SourceKind,
 };
 use crate::exec;
 use crate::hash;
@@ -1498,6 +1498,14 @@ impl Engine {
             }
         }
 
+        // Step 4b: signature gate. Runs on the same checked download the
+        // installer will publish; no re-download between the gates.
+        if app.signature_policy != SignaturePolicy::Off {
+            progress(UpdateProgress::Stage("Verifying signature"));
+            self.signature_gate(app, &asset, &download_path, &downloaded_sha256, rep)
+                .await?;
+        }
+
         // Steps 5-7: installer registry dispatch.
         let inst = installer::lookup(&self.installers, &app.install.kind.key())?;
         let extra_table = app.install.extra_table();
@@ -1542,6 +1550,320 @@ impl Engine {
                 .push(format!("published copy verified for {}", asset.name));
         }
         self.finalize_installer_outcome(app, outcome, rep)
+    }
+
+    /// Step 4b: detached-signature gate, after the digest gate and before
+    /// installer dispatch. The verifier receives the same downloaded file
+    /// the installer will publish (no re-download between gates). Any
+    /// failure leaves `effects_started` false: the installer never runs,
+    /// and the download stays in cache for inspection, exactly as for a
+    /// digest mismatch.
+    ///
+    /// Timeout cleanup kills only the direct verifier child (the
+    /// `exec::run_bounded` contract); descendants may survive. History
+    /// details and bail messages carry fixed D5 reason codes only — never
+    /// argv, URLs, verifier output, or underlying runner errors (the
+    /// bounded runner's own timeout error embeds the expanded command).
+    async fn signature_gate(
+        &self,
+        app: &AppFile,
+        asset: &provider::Asset,
+        artifact: &Path,
+        artifact_sha256: &str,
+        rep: &mut UpdateReport,
+    ) -> Result<()> {
+        match asset.signature_resolution() {
+            provider::SignatureResolution::Ambiguous { names, source } => {
+                let mut detail = Self::signature_detail(
+                    "signature_ambiguous",
+                    &asset.name,
+                    app.signature_policy,
+                    artifact_sha256,
+                    Some(source),
+                );
+                detail["candidates"] = serde_json::json!(names);
+                self.signature_fail(
+                    app,
+                    detail,
+                    format!(
+                        "ambiguous signature sidecars for {} ({}): refusing to install unverified",
+                        asset.name,
+                        names.join(", ")
+                    ),
+                )
+            }
+            provider::SignatureResolution::Missing => {
+                self.signature_absent(app, asset, None, artifact_sha256, rep)
+                    .await
+            }
+            provider::SignatureResolution::Resolved { url, source } => {
+                let timeout =
+                    std::time::Duration::from_secs(app.signature_timeout_secs.unwrap_or(30));
+                let staged = match crate::signature::fetch_signature(
+                    &url,
+                    source,
+                    self.app_proxy(app),
+                    app.allow_insecure_http,
+                    timeout,
+                )
+                .await
+                {
+                    Ok(crate::signature::SignatureFetch::Staged(staged)) => staged,
+                    Ok(crate::signature::SignatureFetch::Missing) => {
+                        return self
+                            .signature_absent(app, asset, Some(source), artifact_sha256, rep)
+                            .await;
+                    }
+                    Err(error) => {
+                        let mut detail = Self::signature_detail(
+                            "signature_fetch_failed",
+                            &asset.name,
+                            app.signature_policy,
+                            artifact_sha256,
+                            Some(source),
+                        );
+                        detail["reason"] = serde_json::json!(error.reason());
+                        if let Some(status) = error.http_status() {
+                            detail["http_status"] = serde_json::json!(status);
+                        }
+                        let message = match error.http_status() {
+                            Some(status) => format!(
+                                "signature fetch failed for {} (http_status {status})",
+                                asset.name
+                            ),
+                            None => format!(
+                                "signature fetch failed for {} ({})",
+                                asset.name,
+                                error.reason()
+                            ),
+                        };
+                        return self.signature_fail(app, detail, message);
+                    }
+                };
+                self.run_signature_verifier(app, asset, artifact, artifact_sha256, &staged, rep)
+                    .await
+            }
+        }
+    }
+
+    /// Absence under D2/D3: `prefer` records a warning and continues,
+    /// `required` stops. `off` never reaches the gate.
+    async fn signature_absent(
+        &self,
+        app: &AppFile,
+        asset: &provider::Asset,
+        source: Option<provider::SignatureSource>,
+        artifact_sha256: &str,
+        rep: &mut UpdateReport,
+    ) -> Result<()> {
+        let mut detail = Self::signature_detail(
+            "signature_missing",
+            &asset.name,
+            app.signature_policy,
+            artifact_sha256,
+            source,
+        );
+        match app.signature_policy {
+            SignaturePolicy::Required => self.signature_fail(
+                app,
+                detail,
+                format!(
+                    "signature policy 'required' but no signature available for {}",
+                    asset.name
+                ),
+            ),
+            SignaturePolicy::Prefer => {
+                detail["level"] = serde_json::json!("warn");
+                self.store
+                    .event("verify_failed", Some(&app.id), Some(&detail.to_string()))?;
+                rep.warnings.push(format!(
+                    "no signature published for {}; accepted under 'prefer'",
+                    asset.name
+                ));
+                Ok(())
+            }
+            SignaturePolicy::Off => Ok(()),
+        }
+    }
+
+    /// Run the configured verifier over the staged signature and the
+    /// checked download. The staged file lives until this returns, so it
+    /// spans the verifier run and is deleted on every path out. Only exit
+    /// 0 passes; a normal nonzero exit is `signature_invalid`, while
+    /// render/spawn/signal/timeout/process failures are
+    /// `signature_verifier_failed`.
+    async fn run_signature_verifier(
+        &self,
+        app: &AppFile,
+        asset: &provider::Asset,
+        artifact: &Path,
+        artifact_sha256: &str,
+        staged: &crate::signature::StagedSignature,
+        rep: &mut UpdateReport,
+    ) -> Result<()> {
+        let mut detail = Self::signature_detail(
+            "signature_verified",
+            &asset.name,
+            app.signature_policy,
+            artifact_sha256,
+            Some(staged.source),
+        );
+        detail["signature_size"] = serde_json::json!(staged.size);
+        detail["signature_sha256"] = serde_json::json!(staged.sha256);
+
+        // Config validation guarantees a command for enabled policies; the
+        // None arm is defensive and reports a fixed reason, never a panic.
+        let Some(cmd) = app.signature_cmd.as_ref() else {
+            detail["kind"] = serde_json::json!("signature_verifier_failed");
+            detail["reason"] = serde_json::json!("not_configured");
+            return self.signature_fail(
+                app,
+                detail,
+                format!(
+                    "signature verifier could not run for {} (not_configured)",
+                    asset.name
+                ),
+            );
+        };
+        let artifact_path = artifact.to_string_lossy();
+        let signature_path = staged.path().to_string_lossy();
+        let vars = BTreeMap::from([
+            ("artifact", artifact_path.as_ref()),
+            ("signature", signature_path.as_ref()),
+        ]);
+        let argv = match exec::substitute(cmd, &vars) {
+            Ok(argv) => argv,
+            Err(_) => {
+                detail["kind"] = serde_json::json!("signature_verifier_failed");
+                detail["reason"] = serde_json::json!("render_failed");
+                return self.signature_fail(
+                    app,
+                    detail,
+                    format!(
+                        "signature verifier could not run for {} (render_failed)",
+                        asset.name
+                    ),
+                );
+            }
+        };
+        if !Self::verifier_resolvable(&argv[0]) {
+            detail["kind"] = serde_json::json!("signature_verifier_failed");
+            detail["reason"] = serde_json::json!("spawn_failed");
+            return self.signature_fail(
+                app,
+                detail,
+                format!(
+                    "signature verifier could not run for {} (spawn_failed)",
+                    asset.name
+                ),
+            );
+        }
+        let timeout = std::time::Duration::from_secs(app.signature_timeout_secs.unwrap_or(30));
+        let started = std::time::Instant::now();
+        match exec::run_bounded(&argv, timeout, 64 * 1024, None, &[], self.app_proxy(app)).await {
+            Ok(out) if out.status => {
+                self.store
+                    .event("verify_ok", Some(&app.id), Some(&detail.to_string()))?;
+                rep.actions
+                    .push(format!("signature verified {}", asset.name));
+                Ok(())
+            }
+            Ok(out) => match out.code {
+                Some(code) => {
+                    detail["kind"] = serde_json::json!("signature_invalid");
+                    detail["exit_code"] = serde_json::json!(code);
+                    self.signature_fail(
+                        app,
+                        detail,
+                        format!(
+                            "signature verification failed for {} (exit {code})",
+                            asset.name
+                        ),
+                    )
+                }
+                None => {
+                    detail["kind"] = serde_json::json!("signature_verifier_failed");
+                    detail["reason"] = serde_json::json!("signal");
+                    self.signature_fail(
+                        app,
+                        detail,
+                        format!(
+                            "signature verifier could not run for {} (signal)",
+                            asset.name
+                        ),
+                    )
+                }
+            },
+            Err(_) => {
+                // The runner's error text embeds the expanded argv, so it
+                // is never surfaced; elapsed time distinguishes a timeout.
+                let reason = if started.elapsed() >= timeout {
+                    "timeout"
+                } else {
+                    "process_failed"
+                };
+                detail["kind"] = serde_json::json!("signature_verifier_failed");
+                detail["reason"] = serde_json::json!(reason);
+                self.signature_fail(
+                    app,
+                    detail,
+                    format!(
+                        "signature verifier could not run for {} ({reason})",
+                        asset.name
+                    ),
+                )
+            }
+        }
+    }
+
+    /// Record a signature-gate failure and stop the update before any
+    /// installer runs. Callers build `message` from fixed reason codes;
+    /// nothing provider- or runner-controlled reaches it.
+    fn signature_fail(
+        &self,
+        app: &AppFile,
+        detail: serde_json::Value,
+        message: String,
+    ) -> Result<()> {
+        self.store
+            .event("verify_failed", Some(&app.id), Some(&detail.to_string()))?;
+        bail!(message)
+    }
+
+    fn signature_detail(
+        kind: &str,
+        asset: &str,
+        policy: SignaturePolicy,
+        artifact_sha256: &str,
+        source: Option<provider::SignatureSource>,
+    ) -> serde_json::Value {
+        let mut detail = serde_json::json!({
+            "kind": kind,
+            "asset": asset,
+            "policy": policy.as_str(),
+            "artifact_sha256": artifact_sha256,
+        });
+        if let Some(source) = source {
+            detail["signature_source"] = serde_json::Value::String(source.as_str().to_owned());
+        }
+        detail
+    }
+
+    /// Whether argv[0] as configured (literal path or PATH name) resolves
+    /// to an executable file. Pre-flighted so a missing verifier reports
+    /// `spawn_failed` distinctly from a timeout without inspecting runner
+    /// error text, which embeds the expanded argv.
+    fn verifier_resolvable(argv0: &str) -> bool {
+        if argv0.contains('/') {
+            let expanded = crate::config::expand_tilde(argv0);
+            return provider::is_executable_file(&expanded);
+        }
+        std::env::var_os("PATH")
+            .map(|path| {
+                std::env::split_paths(&path)
+                    .any(|dir| provider::is_executable_file(&dir.join(argv0)))
+            })
+            .unwrap_or(false)
     }
 
     /// Confirm a copy-only installer published exactly the bytes that passed

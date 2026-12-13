@@ -386,6 +386,11 @@ tag_regex = '^v?\d'              # optional filter on tag/release name
 asset_selector = "App-{version}-{os:linux}-{arch:x86_64}.AppImage"
 # asset_regex = '^App-.*-x86_64\.AppImage$'  # alternative hand-authored filter
 include_prereleases = false
+# Optional detached-signature verification (manual configuration only):
+# signature_policy = "required"    # off | prefer | required (default off)
+# signature_cmd = ["minisign", "-V", "-m", "{artifact}", "-x", "{signature}", "-p", "/path/to/trusted.pub"]
+# signature_suffix = ".minisig"    # optional pin; default siblings: .minisig, .asc, .sig, .sigstore
+# signature_timeout_secs = 30      # optional; 1-300 seconds
 
 [install]
 type = "appimage"                # appimage | archive | dir | deb | none
@@ -404,6 +409,11 @@ link_regex = 'href="(?P<href>[^"]+\.AppImage)"'             # named group href r
 version_capture = '(?P<version>\d+\.\d+(\.\d+)?)'           # named group version required
 base_url = "https://example.com/"                           # resolves relative hrefs
 digest_suffix = ".sha256"                                   # optional digest sidecars
+# Optional detached-signature verification (manual configuration only):
+# signature_policy = "required"                             # off | prefer | required (default off)
+# signature_cmd = ["minisign", "-V", "-m", "{artifact}", "-x", "{signature}", "-p", "/path/to/trusted.pub"]
+# signature_suffix = ".minisig"                             # required here when a policy is enabled
+# signature_timeout_secs = 30                               # optional; 1-300 seconds
 # Optional app-level rule; chooses one of several matching links by filename,
 # URL path, or full URL. Unsure? Preview it with `updatium validate <ID>`.
 # asset_selector = "App-{version}-{os:linux}-{arch:x86_64}.AppImage"

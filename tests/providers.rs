@@ -13,6 +13,8 @@ fn app(kind: SourceKind, insecure_http: bool) -> AppSource {
         allow_insecure_http: insecure_http,
         proxy: None,
         kind,
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     }
 }
 

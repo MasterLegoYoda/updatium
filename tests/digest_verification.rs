@@ -11,7 +11,7 @@ use updatium::config::{AppSource, GithubReleasesCfg, SourceKind};
 use updatium::engine::{Engine, UpdateOpts};
 use updatium::net;
 use updatium::provider::github_releases::GithubReleases;
-use updatium::provider::{Provider, Release};
+use updatium::provider::{Provider, Release, SignatureResolution, SignatureSource};
 
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -236,6 +236,8 @@ async fn github_rejects_malformed_inline_digests_with_asset_context() {
         allow_insecure_http: false,
         proxy: None,
         kind: SourceKind::GithubReleases(github_cfg(&base)),
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let error = GithubReleases::new(vec![])
         .check(&app, &http)
@@ -316,6 +318,8 @@ async fn github_discovers_common_checksum_siblings_case_insensitively() {
         allow_insecure_http: true,
         proxy: None,
         kind: SourceKind::GithubReleases(github_cfg(&base)),
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let releases: Vec<Release> = GithubReleases::new(vec![])
         .check(&app, &http)
@@ -381,6 +385,8 @@ async fn oversized_checksum_sidecar_is_rejected() {
         allow_insecure_http: true,
         proxy: None,
         kind: SourceKind::GithubReleases(github_cfg(&base)),
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let error = GithubReleases::new(vec![])
         .check(&app, &http)
@@ -389,5 +395,64 @@ async fn oversized_checksum_sidecar_is_rejected() {
     let error = format!("{error:#}");
     assert!(error.contains("exceeds"), "{error}");
     assert!(error.contains("checksums.txt"), "{error}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn github_attaches_signature_siblings_and_excludes_them_when_enabled() {
+    let router = Router::new().route(
+        "/gh/repos/demo/app/releases",
+        get(|| async {
+            Json(serde_json::json!([{
+                "tag_name": "v1.0.0",
+                "assets": [
+                    {"name": "app-1.0.0.AppImage", "browser_download_url": "https://example.invalid/app-1.0.0.AppImage"},
+                    {"name": "APP-1.0.0.APPIMAGE.MINISIG", "browser_download_url": "https://example.invalid/APP-1.0.0.APPIMAGE.MINISIG"},
+                    {"name": "other-2.0.0.AppImage", "browser_download_url": "https://example.invalid/other-2.0.0.AppImage"},
+                    {"name": "other-2.0.0.AppImage.minisig", "browser_download_url": "https://example.invalid/other-2.0.0.AppImage.minisig"},
+                    {"name": "other-2.0.0.AppImage.asc", "browser_download_url": "https://example.invalid/other-2.0.0.AppImage.asc"},
+                ]
+            }]))
+        }),
+    );
+    let (base, server) = spawn(router).await;
+    let http = net::build_client().unwrap();
+    let mut cfg = github_cfg(&base);
+    cfg.asset_regex = None;
+    let app = AppSource {
+        allow_insecure_http: false,
+        proxy: None,
+        kind: SourceKind::GithubReleases(cfg),
+        signature_policy: updatium::config::SignaturePolicy::Required,
+        signature_suffix: None,
+    };
+    // The unrelated asset's ambiguity must not abort discovery.
+    let releases = GithubReleases::new(vec![])
+        .check(&app, &http)
+        .await
+        .unwrap();
+    let release = &releases[0];
+    let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, vec!["app-1.0.0.AppImage", "other-2.0.0.AppImage"]);
+
+    let app_asset = &release.assets[0];
+    assert_eq!(
+        app_asset.signature_resolution(),
+        SignatureResolution::Resolved {
+            url: url::Url::parse("https://example.invalid/APP-1.0.0.APPIMAGE.MINISIG").unwrap(),
+            source: SignatureSource::GithubSibling,
+        }
+    );
+    let other = &release.assets[1];
+    assert_eq!(
+        other.signature_resolution(),
+        SignatureResolution::Ambiguous {
+            names: vec![
+                "other-2.0.0.AppImage.minisig".into(),
+                "other-2.0.0.AppImage.asc".into()
+            ],
+            source: SignatureSource::GithubSibling,
+        }
+    );
     server.abort();
 }

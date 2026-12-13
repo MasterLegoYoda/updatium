@@ -12,6 +12,8 @@ fn app(kind: SourceKind) -> AppSource {
         allow_insecure_http: true,
         proxy: None,
         kind,
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     }
 }
 

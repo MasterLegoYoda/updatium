@@ -1,6 +1,9 @@
 //! provider = "github-releases": GitHub (or GHES) release assets.
 
-use super::{Asset, DigestSource, Provider, Release, checksum_sibling_names};
+use super::{
+    Asset, DigestSource, Provider, Release, SignatureSource, checksum_sibling_names,
+    is_signature_sidecar_of_any, signature_sibling_names,
+};
 use crate::config::{AppSource, SourceKind};
 use crate::hash::{Digest, MAX_CHECKSUM_BYTES, resolve_checksum};
 use crate::net;
@@ -160,12 +163,20 @@ impl Provider for GithubReleases {
                         continue;
                     }
                 }
+                let signature_enabled = app.signature_policy != crate::config::SignaturePolicy::Off;
+                let signature_pin = app.signature_suffix.as_deref();
+                let all_names: Vec<&str> = r.assets.iter().map(|a| a.name.as_str()).collect();
                 let mut assets = Vec::new();
                 for a in &r.assets {
                     if let Some(re) = &asset_re {
                         if !re.is_match(&a.name) {
                             continue;
                         }
+                    }
+                    if signature_enabled
+                        && is_signature_sidecar_of_any(&a.name, &all_names, signature_pin)
+                    {
+                        continue;
                     }
                     let url = url::Url::parse(&a.browser_download_url)
                         .with_context(|| format!("bad asset URL {:?}", a.browser_download_url))?;
@@ -193,12 +204,17 @@ impl Provider for GithubReleases {
                             None => (None, None),
                         },
                     };
+                    let (signature_url, signature_source, signature_ambiguous) =
+                        signature_fields(&r.assets, &a.name, signature_pin)?;
                     assets.push(Asset {
                         name: a.name.clone(),
                         url,
                         size: a.size,
                         digest,
                         digest_source,
+                        signature_url,
+                        signature_source,
+                        signature_ambiguous,
                     });
                 }
                 out.push(Release {
@@ -218,6 +234,42 @@ impl Provider for GithubReleases {
             }
         }
         Ok(out)
+    }
+}
+
+/// Resolve detached-signature candidates for one asset from the release's
+/// full asset list (before `asset_regex` filtering): exactly one match
+/// resolves its URL, multiple matches are recorded by name and never tried.
+fn signature_fields(
+    siblings: &[GhAsset],
+    asset_name: &str,
+    pin: Option<&str>,
+) -> Result<(Option<url::Url>, Option<SignatureSource>, Vec<String>)> {
+    let wanted = signature_sibling_names(asset_name, pin);
+    let matches: Vec<&GhAsset> = siblings
+        .iter()
+        .filter(|sibling| {
+            wanted
+                .iter()
+                .any(|name| sibling.name.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Ok((None, None, Vec::new())),
+        [only] => Ok((
+            Some(
+                url::Url::parse(&only.browser_download_url).with_context(|| {
+                    format!("bad signature sibling URL {:?}", only.browser_download_url)
+                })?,
+            ),
+            Some(SignatureSource::GithubSibling),
+            Vec::new(),
+        )),
+        many => Ok((
+            None,
+            Some(SignatureSource::GithubSibling),
+            many.iter().map(|sibling| sibling.name.clone()).collect(),
+        )),
     }
 }
 
@@ -263,3 +315,53 @@ fn truncate(s: &str, n: usize) -> &str {
 // Keep Arc import used even as signatures evolve.
 #[allow(unused)]
 fn _assert_send_sync(_: Arc<dyn Provider>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gh(name: &str) -> GhAsset {
+        GhAsset {
+            name: name.into(),
+            browser_download_url: format!("https://example.com/dl/{name}"),
+            size: None,
+            digest: None,
+        }
+    }
+
+    #[test]
+    fn signature_fields_resolve_unique_match_case_insensitively() {
+        let siblings = vec![gh("App-1.AppImage"), gh("app-1.appimage.MINISIG")];
+        let (url, source, ambiguous) = signature_fields(&siblings, "App-1.AppImage", None).unwrap();
+        assert_eq!(
+            url.as_ref().map(|u| u.path()),
+            Some("/dl/app-1.appimage.MINISIG")
+        );
+        assert_eq!(source, Some(SignatureSource::GithubSibling));
+        assert!(ambiguous.is_empty());
+    }
+
+    #[test]
+    fn signature_fields_record_multiple_matches_without_resolving() {
+        let siblings = vec![gh("app"), gh("app.minisig"), gh("app.asc")];
+        let (url, source, ambiguous) = signature_fields(&siblings, "app", None).unwrap();
+        assert!(url.is_none());
+        assert_eq!(source, Some(SignatureSource::GithubSibling));
+        assert_eq!(ambiguous, vec!["app.minisig", "app.asc"]);
+    }
+
+    #[test]
+    fn signature_fields_pin_selects_exactly_one_suffix() {
+        let siblings = vec![gh("app"), gh("app.minisig"), gh("app.asc")];
+        let (url, _, ambiguous) = signature_fields(&siblings, "app", Some(".asc")).unwrap();
+        assert_eq!(url.unwrap().path(), "/dl/app.asc");
+        assert!(ambiguous.is_empty());
+    }
+
+    #[test]
+    fn signature_fields_no_match_is_missing() {
+        let siblings = vec![gh("app"), gh("other.minisig")];
+        let (url, source, ambiguous) = signature_fields(&siblings, "app", None).unwrap();
+        assert!(url.is_none() && source.is_none() && ambiguous.is_empty());
+    }
+}

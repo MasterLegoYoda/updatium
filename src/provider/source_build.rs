@@ -87,6 +87,8 @@ impl Provider for SourceBuild {
                             allow_insecure_http: app.allow_insecure_http,
                             proxy: app.proxy.clone(),
                             kind: SourceKind::GithubReleases(gh_cfg),
+                            signature_policy: app.signature_policy,
+                            signature_suffix: app.signature_suffix.clone(),
                         },
                         http,
                     )

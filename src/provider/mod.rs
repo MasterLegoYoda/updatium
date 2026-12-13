@@ -8,7 +8,7 @@ pub mod github_releases;
 pub mod html_links;
 pub mod source_build;
 
-use crate::config::{AppSource, GlobalConfig};
+use crate::config::{AppSource, GlobalConfig, SignaturePolicy};
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -53,6 +53,44 @@ impl DigestSource {
     }
 }
 
+/// Where a resolved detached signature came from, recorded with
+/// verification history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureSource {
+    GithubSibling,
+    HtmlSuffix,
+    ExternalPlugin,
+}
+
+impl SignatureSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GithubSibling => "github_sibling",
+            Self::HtmlSuffix => "html_suffix",
+            Self::ExternalPlugin => "external_plugin",
+        }
+    }
+}
+
+/// How a selected asset's detached signature resolved at discovery time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureResolution {
+    /// No candidate: no GitHub sibling, no plugin `signature_url`, or no
+    /// HTML suffix configured.
+    Missing,
+    /// Exactly one candidate URL.
+    Resolved {
+        url: url::Url,
+        source: SignatureSource,
+    },
+    /// More than one candidate matched; never try candidates until one works.
+    Ambiguous {
+        names: Vec<String>,
+        source: SignatureSource,
+    },
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Asset {
     pub name: String,
@@ -65,6 +103,19 @@ pub struct Asset {
     /// Provider metadata that supplied `digest`, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest_source: Option<DigestSource>,
+    /// The single resolved detached-signature URL for this asset (a unique
+    /// GitHub sibling or a plugin-supplied `signature_url`), when known.
+    /// Withheld when `signature_ambiguous` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_url: Option<url::Url>,
+    /// Where `signature_url` came from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_source: Option<SignatureSource>,
+    /// Names of multiple matching GitHub signature siblings, when discovery
+    /// was ambiguous for this asset. Fetching must fail closed, never
+    /// try-each-until-valid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_ambiguous: Vec<String>,
 }
 
 impl Asset {
@@ -74,6 +125,27 @@ impl Asset {
             .as_deref()
             .and_then(|digest| digest.split_once(':'))
             .map(|(_, hex)| hex)
+    }
+
+    /// The detached-signature resolution recorded by the provider, if any.
+    pub fn signature_resolution(&self) -> SignatureResolution {
+        if !self.signature_ambiguous.is_empty() {
+            match self.signature_source {
+                Some(source) => SignatureResolution::Ambiguous {
+                    names: self.signature_ambiguous.clone(),
+                    source,
+                },
+                None => SignatureResolution::Missing,
+            }
+        } else {
+            match (&self.signature_url, &self.signature_source) {
+                (Some(url), Some(source)) => SignatureResolution::Resolved {
+                    url: url.clone(),
+                    source: *source,
+                },
+                _ => SignatureResolution::Missing,
+            }
+        }
     }
 }
 
@@ -284,6 +356,19 @@ impl ExternalProvider {
                 } else {
                     asset.digest_source = None;
                 }
+                tag_external_signature(asset);
+            }
+            if app.signature_policy != SignaturePolicy::Off {
+                let names: Vec<String> = release
+                    .assets
+                    .iter()
+                    .map(|asset| asset.name.clone())
+                    .collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let pin = app.signature_suffix.as_deref();
+                release
+                    .assets
+                    .retain(|asset| !is_signature_sidecar_of_any(&asset.name, &refs, pin));
             }
         }
         Ok(parsed.releases)
@@ -400,6 +485,43 @@ pub fn checksum_sibling_names(asset_name: &str) -> Vec<String> {
     names
 }
 
+/// Detached-signature suffixes matched when no `signature_suffix` pin is
+/// configured. SBOM suffixes are deliberately not signatures.
+pub const DEFAULT_SIGNATURE_SUFFIXES: &[&str] = &[".minisig", ".asc", ".sig", ".sigstore"];
+
+/// Signature sibling filenames for a release asset: only the configured pin
+/// when one is set, otherwise every default suffix. Callers match these
+/// case-insensitively against their asset list.
+pub fn signature_sibling_names(asset_name: &str, pin: Option<&str>) -> Vec<String> {
+    match pin {
+        Some(pin) => vec![format!("{asset_name}{pin}")],
+        None => DEFAULT_SIGNATURE_SUFFIXES
+            .iter()
+            .map(|suffix| format!("{asset_name}{suffix}"))
+            .collect(),
+    }
+}
+
+/// True when `name` is the detached-signature sibling of any name in
+/// `others` (exact `<other><suffix>` match, case-insensitive). A sibling
+/// name is strictly longer than the asset it signs, so an asset can never
+/// be its own sidecar by this check.
+pub fn is_signature_sidecar_of_any(name: &str, others: &[&str], pin: Option<&str>) -> bool {
+    others.iter().any(|other| {
+        signature_sibling_names(other, pin)
+            .iter()
+            .any(|sibling| sibling.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Tag a plugin-supplied `signature_url` with its source, mirroring digest
+/// normalization for external providers.
+fn tag_external_signature(asset: &mut Asset) {
+    if asset.signature_url.is_some() {
+        asset.signature_source = Some(SignatureSource::ExternalPlugin);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +547,9 @@ mod tests {
             size: None,
             digest: Some(digest.into()),
             digest_source: None,
+            signature_url: None,
+            signature_source: None,
+            signature_ambiguous: Vec::new(),
         };
         let hex = "a".repeat(64);
         assert_eq!(
@@ -433,5 +558,80 @@ mod tests {
         );
         assert_eq!(asset("malformed").digest_hex(), None);
         assert_eq!(asset("unused").digest_hex(), None);
+    }
+
+    #[test]
+    fn signature_sibling_names_honor_pin_and_defaults() {
+        assert_eq!(
+            signature_sibling_names("app.AppImage", None),
+            vec![
+                "app.AppImage.minisig",
+                "app.AppImage.asc",
+                "app.AppImage.sig",
+                "app.AppImage.sigstore",
+            ]
+        );
+        assert_eq!(
+            signature_sibling_names("app.AppImage", Some(".asc")),
+            vec!["app.AppImage.asc"]
+        );
+    }
+
+    #[test]
+    fn signature_sidecar_detection_is_exact_and_case_insensitive() {
+        let others = ["app.AppImage", "other.bin"];
+        assert!(is_signature_sidecar_of_any(
+            "app.AppImage.MINISIG",
+            &others,
+            None
+        ));
+        assert!(!is_signature_sidecar_of_any("app.AppImage", &others, None));
+        assert!(!is_signature_sidecar_of_any(
+            "other.bin.minisig",
+            &others,
+            Some(".asc")
+        ));
+        // An asset is never its own sidecar.
+        assert!(!is_signature_sidecar_of_any(
+            "app.AppImage.minisig",
+            &["app.AppImage.minisig"],
+            None
+        ));
+    }
+
+    #[test]
+    fn external_signature_url_resolves_after_tagging_and_legacy_stays_missing() {
+        let mut asset: Asset = serde_json::from_str(
+            r#"{"name":"app","url":"https://example.com/app","signature_url":"https://example.com/app.sig"}"#,
+        )
+        .unwrap();
+        assert_eq!(asset.signature_resolution(), SignatureResolution::Missing);
+        tag_external_signature(&mut asset);
+        assert_eq!(
+            asset.signature_resolution(),
+            SignatureResolution::Resolved {
+                url: url::Url::parse("https://example.com/app.sig").unwrap(),
+                source: SignatureSource::ExternalPlugin,
+            }
+        );
+
+        let legacy: Asset =
+            serde_json::from_str(r#"{"name":"app","url":"https://example.com/app"}"#).unwrap();
+        assert_eq!(legacy.signature_resolution(), SignatureResolution::Missing);
+    }
+
+    #[test]
+    fn ambiguous_github_resolution_names_all_candidates() {
+        let asset: Asset = serde_json::from_str(
+            r#"{"name":"app","url":"https://example.com/app","signature_source":"github_sibling","signature_ambiguous":["app.minisig","app.asc"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            asset.signature_resolution(),
+            SignatureResolution::Ambiguous {
+                names: vec!["app.minisig".into(), "app.asc".into()],
+                source: SignatureSource::GithubSibling,
+            }
+        );
     }
 }
