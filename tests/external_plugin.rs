@@ -47,6 +47,8 @@ async fn stub_provider_round_trips_config() {
             id: "stub".into(),
             raw,
         },
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let rels = prov
         .check(&src, &net::build_client().unwrap())
@@ -93,6 +95,8 @@ esac
             id: "proxy".into(),
             raw: serde_json::json!({}),
         },
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     assert!(
         prov.check(&src, &net::build_client().unwrap())
@@ -121,6 +125,8 @@ async fn wrong_protocol_version_is_rejected() {
             id: "future".into(),
             raw: serde_json::Value::Object(Default::default()),
         },
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let err = prov
         .check(&src, &net::build_client().unwrap())
@@ -149,6 +155,8 @@ async fn nonzero_exit_surfaces_stderr() {
             id: "broken".into(),
             raw: serde_json::Value::Object(Default::default()),
         },
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     };
     let err = prov
         .check(&src, &net::build_client().unwrap())
@@ -219,6 +227,8 @@ esac
                 id: name.into(),
                 raw: serde_json::json!({}),
             },
+            signature_policy: updatium::config::SignaturePolicy::Off,
+            signature_suffix: None,
         };
         async move { prov.check(&src, &net::build_client().unwrap()).await }
     };

@@ -3,8 +3,8 @@
 //! app-level `asset_selector` (or the historical largest-URL fallback) decides
 //! which one is installed.
 
-use super::{Asset, DigestSource, Provider, Release};
-use crate::config::{AppSource, SourceKind};
+use super::{Asset, DigestSource, Provider, Release, SignatureSource, is_signature_sidecar_of_any};
+use crate::config::{AppSource, SignaturePolicy, SourceKind};
 use crate::hash::{Digest, MAX_CHECKSUM_BYTES, resolve_checksum};
 use crate::net;
 use anyhow::{Context, Result, bail};
@@ -95,13 +95,32 @@ impl Provider for HtmlLinks {
                     .map(|digest| digest.to_string()),
                 None => None,
             };
+            let (signature_url, signature_source) = match app.signature_suffix.as_deref() {
+                Some(suffix) => (
+                    Some(signature_url_for(&absolute, suffix)),
+                    Some(SignatureSource::HtmlSuffix),
+                ),
+                None => (None, None),
+            };
             assets.push(Asset {
                 name,
                 url: absolute,
                 size: None,
                 digest_source: digest.as_ref().map(|_| DigestSource::Sidecar),
                 digest,
+                signature_url,
+                signature_source,
+                signature_ambiguous: Vec::new(),
             });
+        }
+
+        if app.signature_policy != SignaturePolicy::Off {
+            let pin = app.signature_suffix.as_deref();
+            for assets in by_version.values_mut() {
+                let names: Vec<String> = assets.iter().map(|asset| asset.name.clone()).collect();
+                let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                assets.retain(|asset| !is_signature_sidecar_of_any(&asset.name, &refs, pin));
+            }
         }
 
         let mut out = Vec::new();
@@ -115,6 +134,16 @@ impl Provider for HtmlLinks {
         }
         Ok(out)
     }
+}
+
+/// The detached-signature candidate URL for an HTML asset: the configured
+/// suffix appended to the URL path, preserving the query and clearing any
+/// fragment. Existence is only probed by fetching during an actual update.
+fn signature_url_for(asset_url: &url::Url, suffix: &str) -> url::Url {
+    let mut candidate = asset_url.clone();
+    candidate.set_path(&format!("{}{}", candidate.path(), suffix));
+    candidate.set_fragment(None);
+    candidate
 }
 
 /// Try `<asset-url><suffix>`; a missing file (404 / fetch error) is simply no
@@ -142,4 +171,18 @@ async fn probe_digest(
         .to_string();
     resolve_checksum(&text, &sidecar_name, asset_name)
         .with_context(|| format!("parsing checksum sidecar {candidate}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_url_appends_suffix_to_path_keeping_query_dropping_fragment() {
+        let asset = url::Url::parse("https://example.com/dl/app.AppImage?token=1#frag").unwrap();
+        let candidate = signature_url_for(&asset, ".minisig");
+        assert_eq!(candidate.path(), "/dl/app.AppImage.minisig");
+        assert_eq!(candidate.query(), Some("token=1"));
+        assert_eq!(candidate.fragment(), None);
+    }
 }

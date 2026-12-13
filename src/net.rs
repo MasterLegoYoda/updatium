@@ -14,6 +14,22 @@ pub fn build_client() -> Result<reqwest::Client> {
 
 /// Build a client using an explicit proxy for both HTTP and HTTPS requests.
 pub fn build_client_with_proxy(proxy: Option<&str>) -> Result<reqwest::Client> {
+    build_client_inner(proxy, None)
+}
+
+/// Build a client with an explicit redirect policy (signature fetches
+/// enforce the app's HTTPS rule on every redirect hop).
+pub fn build_client_with_redirect_policy(
+    proxy: Option<&str>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<reqwest::Client> {
+    build_client_inner(proxy, Some(redirect))
+}
+
+fn build_client_inner(
+    proxy: Option<&str>,
+    redirect: Option<reqwest::redirect::Policy>,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(concat!("updatium/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30));
@@ -31,6 +47,9 @@ pub fn build_client_with_proxy(proxy: Option<&str>) -> Result<reqwest::Client> {
         );
         builder = builder
             .proxy(reqwest::Proxy::all(proxy).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?);
+    }
+    if let Some(policy) = redirect {
+        builder = builder.redirect(policy);
     }
     builder.build().context("building HTTP client")
 }
@@ -122,10 +141,10 @@ fn seed_resumed(hashers: &mut DownloadHashers, path: &Path, length: u64) -> Resu
     Ok(())
 }
 
-fn ensure_scheme(url: &url::Url, opts: &DownloadOpts) -> Result<()> {
+pub(crate) fn ensure_scheme(url: &url::Url, allow_insecure_http: bool) -> Result<()> {
     match url.scheme() {
         "https" => Ok(()),
-        "http" if opts.allow_insecure_http => Ok(()),
+        "http" if allow_insecure_http => Ok(()),
         other => bail!(
             "refusing non-HTTPS URL ({other}:) — set allow_insecure_http = true on the app to permit http"
         ),
@@ -263,7 +282,7 @@ pub async fn download_hashed_with_progress(
     verification: Option<DigestAlgorithm>,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
 ) -> Result<DownloadOutcome> {
-    ensure_scheme(url, opts)?;
+    ensure_scheme(url, opts.allow_insecure_http)?;
     tokio::time::timeout(
         opts.timeout,
         download_inner(
@@ -279,10 +298,10 @@ pub async fn download_hashed_with_progress(
     .map_err(|_| anyhow::anyhow!("download timed out after {:?}", opts.timeout))?
 }
 
-/// Read a response body into text, failing once `limit` bytes is exceeded.
-/// Used for checksum sidecars so a hostile or broken endpoint cannot consume
-/// unbounded memory.
-pub async fn read_text_bounded(mut response: reqwest::Response, limit: usize) -> Result<String> {
+/// Read a response body into raw bytes, failing once `limit` bytes is
+/// exceeded. Used for sidecars (checksum text, signature bodies) so a
+/// hostile or broken endpoint cannot consume unbounded memory.
+pub async fn read_bytes_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.context("reading response body")? {
         if bytes.len().saturating_add(chunk.len()) > limit {
@@ -290,6 +309,12 @@ pub async fn read_text_bounded(mut response: reqwest::Response, limit: usize) ->
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+/// Read a response body into text, failing once `limit` bytes is exceeded.
+pub async fn read_text_bounded(response: reqwest::Response, limit: usize) -> Result<String> {
+    let bytes = read_bytes_bounded(response, limit).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

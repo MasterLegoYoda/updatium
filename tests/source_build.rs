@@ -13,6 +13,8 @@ fn app(cfg: SourceBuildCfg) -> AppSource {
         allow_insecure_http: false,
         proxy: None,
         kind: SourceKind::SourceBuild(cfg),
+        signature_policy: updatium::config::SignaturePolicy::Off,
+        signature_suffix: None,
     }
 }
 

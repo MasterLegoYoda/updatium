@@ -22,6 +22,7 @@ pub mod recipes;
 pub mod removal;
 mod retention;
 pub mod self_update;
+pub mod signature;
 pub mod store;
 pub mod tui;
 pub mod version;

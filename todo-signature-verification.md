@@ -172,21 +172,21 @@ mirroring `asset_selector`/`remove_cmd` handling):
       add `signature_policy`, `signature_cmd`, `signature_suffix`,
       `signature_timeout_secs` fields to `AppFile`, parsed beside
       `digest_policy` in `AppFile::parse_value` with the validation above.
-- [ ] No generated config in onboarding v1: `src/onboarding.rs` does not emit
+- [x] No generated config in onboarding v1: `src/onboarding.rs` does not emit
       signature keys (manual configuration only). CLI example template in
       `src/cli.rs` (beside `digest_suffix`) gains commented signature lines.
 
 ### 2. Signature discovery and bounded fetch
 
-- [ ] Implement D3's provider-specific discovery and source reporting; keep
+- [x] Implement D3's provider-specific discovery and source reporting; keep
       discovered signature sidecars out of installable candidates when enabled.
       Discovery and ambiguity must concern the selected artifact, not abort on
       an unrelated asset or change the legacy selection path when off.
-- [ ] Fetch only the resolved signature with the app's proxy and a full
+- [x] Fetch only the resolved signature with the app's proxy and a full
       request/body deadline. Enforce HTTPS (or the explicit HTTP opt-in) on
       the initial URL and every redirect. Read raw bytes with a 1 MiB cap;
       oversize and transport errors are failures, not absence.
-- [ ] Use a private temporary file for signature bytes with a local filename
+- [x] Use a private temporary file for signature bytes with a local filename
       independent of provider metadata. Retain it through the verifier run,
       then clean it up on success or failure. Do not cache verifier verdicts.
 

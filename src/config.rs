@@ -884,6 +884,13 @@ pub struct AppSource {
     pub allow_insecure_http: bool,
     /// Effective configured proxy for provider subprocesses.
     pub proxy: Option<String>,
+    /// Effective signature policy. Providers attach signature candidates
+    /// from already-known lists/URLs and, when this is not `off`, keep
+    /// discovered signature sidecars out of installable assets. Fetching
+    /// happens only during an actual update, never in `check`.
+    pub signature_policy: SignaturePolicy,
+    /// Configured `signature_suffix` pin, when set.
+    pub signature_suffix: Option<String>,
     pub kind: SourceKind,
 }
 
@@ -970,6 +977,8 @@ impl AppFile {
         AppSource {
             allow_insecure_http: self.allow_insecure_http,
             proxy: self.proxy.clone(),
+            signature_policy: self.signature_policy,
+            signature_suffix: self.signature_suffix.clone(),
             kind: self.source_kind.clone(),
         }
     }
@@ -1962,6 +1971,9 @@ install:
                     size: None,
                     digest: None,
                     digest_source: None,
+                    signature_url: None,
+                    signature_source: None,
+                    signature_ambiguous: Vec::new(),
                 })
                 .collect(),
         };
@@ -2023,6 +2035,9 @@ install:
                     size: None,
                     digest: None,
                     digest_source: None,
+                    signature_url: None,
+                    signature_source: None,
+                    signature_ambiguous: Vec::new(),
                 })
                 .collect(),
         };

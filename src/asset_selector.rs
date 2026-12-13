@@ -1206,6 +1206,9 @@ mod tests {
             size: None,
             digest: None,
             digest_source: None,
+            signature_url: None,
+            signature_source: None,
+            signature_ambiguous: Vec::new(),
         }
     }
 
@@ -1407,6 +1410,9 @@ mod tests {
             size: None,
             digest: None,
             digest_source: None,
+            signature_url: None,
+            signature_source: None,
+            signature_ambiguous: Vec::new(),
         };
         let full = Selector::parse("https://example.com/releases/{version}/tool.AppImage").unwrap();
         assert!(full.matches_asset(&asset, "1.2.3"));
@@ -1447,6 +1453,9 @@ mod tests {
                 size: None,
                 digest: None,
                 digest_source: None,
+                signature_url: None,
+                signature_source: None,
+                signature_ambiguous: Vec::new(),
             },
         ];
         let selection = select(Some(rule), &ambiguous, "1.2.3", Some(AssetFallback::First));
